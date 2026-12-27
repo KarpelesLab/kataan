@@ -56,6 +56,10 @@ jobs:
   core_builds:
     name: Core / no_std builds
     runs-on: ubuntu-latest
+    env:
+      # An item only the host, the JIT or the module loader uses must say so
+      # (a `cfg`, or a `cfg_attr` allow naming the feature), not warn here.
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v6
 
@@ -74,6 +78,10 @@ jobs:
 
       - name: Build with regex but no host
         run: cargo build --no-default-features --features alloc,regex,intl
+
+      # The browser build's feature set (pages.yml builds it for wasm32).
+      - name: Build the browser feature set
+        run: cargo build --no-default-features --features std,regex,intl,module,ffi
 
   c_abi:
     name: C ABI smoke test

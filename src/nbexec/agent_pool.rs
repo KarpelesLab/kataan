@@ -223,6 +223,7 @@ impl AgentPool {
     /// A pool whose agents run in parallel: there is no baton (taking,
     /// yielding and releasing it do nothing), only the shared waiter lists
     /// and report queue. A host's `worker_threads` agents use it.
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn parallel() -> Self {
         AgentPool {
             baton: false,
@@ -265,6 +266,7 @@ impl AgentPool {
     /// A host stopped `agent`: a blocking wait it is parked in returns
     /// `"timed-out"` now, and any later one at once (its interpreter's
     /// interrupt then unwinds it).
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn cancel(&self, agent: usize) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = s.cancelled.get_mut(agent) {
@@ -436,6 +438,7 @@ impl AgentPool {
 
     /// A host agent leaves for good (its thread is ending) while holding
     /// the baton: marks it finished and hands the baton on.
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn leave(&self, agent: usize) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = s.agents.get_mut(agent) {

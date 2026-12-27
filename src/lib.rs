@@ -43,11 +43,11 @@ extern crate std;
 /// ABI (AAPCS64) on AArch64. An ABI string cannot be a macro argument, so
 /// the two spellings are two macros: `jit_abi!(fn(A) -> R)` is the function
 /// pointer type, `jit_extern! { fn name(..) { .. } }` the function item.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 macro_rules! jit_abi {
     ($($t:tt)*) => { extern "sysv64" $($t)* };
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(feature = "jit", not(target_arch = "x86_64")))]
 macro_rules! jit_abi {
     ($($t:tt)*) => { extern "C" $($t)* };
 }

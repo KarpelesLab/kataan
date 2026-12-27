@@ -160,6 +160,7 @@ pub(crate) struct CloneHooks {
 
 impl CloneHooks {
     /// No hook registered (a pristine interpreter's state).
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         self.error.is_none() && self.serialize.is_none() && self.deserialize.is_none()
     }

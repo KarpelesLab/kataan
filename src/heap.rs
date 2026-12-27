@@ -617,6 +617,7 @@ impl<T> Heap<T> {
     /// handle into this heap names the same value in the copy (the realm boot
     /// template, `Realm::fork`). `None` when `copy` refuses a value, or in
     /// GC-verification mode (its poison records are not copied).
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) fn try_clone_with(&self, copy: impl Fn(&T) -> Option<T>) -> Option<Self> {
         if self.poison.is_some() {
             return None;

@@ -29,6 +29,7 @@ impl Interp {
     /// or for source the cache cannot serve (it does not parse or compile:
     /// the caller's ordinary path reports that). The run collects when
     /// `collect` (see `Interp::with_rooted_run`).
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn run_script_cached(
         &mut self,
         source: &str,

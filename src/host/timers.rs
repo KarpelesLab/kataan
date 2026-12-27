@@ -57,7 +57,7 @@
 
 use crate::nbexec::{ExecError, Interp};
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "module"))]
 pub(crate) use imp::install_async;
 #[cfg(feature = "std")]
 pub(crate) use imp::{

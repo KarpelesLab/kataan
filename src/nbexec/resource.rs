@@ -709,6 +709,7 @@ impl Interp {
     /// `src instanceof $262.AbstractModuleSource` holds. Handed to a module
     /// record that has a source-phase representation (see
     /// `module::MODULE_SOURCE_KEY`).
+    #[cfg_attr(not(all(feature = "module", feature = "std")), allow(dead_code))]
     pub(crate) fn module_source_object(&mut self) -> NanBox {
         let (_, proto) = self.module_source_intrinsic();
         let obj = self.realm.new_object_with_proto(Some(proto));

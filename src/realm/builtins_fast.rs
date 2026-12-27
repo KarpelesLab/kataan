@@ -346,6 +346,7 @@ impl Realm {
     /// `at[i].0` still holds the value with bits `at[i].1` — for a caller that
     /// has checked the object's key epoch (so its layout) is the same.
     #[must_use]
+    #[cfg_attr(not(feature = "regex"), allow(dead_code))]
     pub(crate) fn own_data_all_hold(
         &self,
         handle: Handle,
@@ -418,7 +419,7 @@ impl Realm {
     /// the proved methods of `need` (the host's `NEED_*` bits) under the
     /// proved key epoch and cell-swap count, in the realm that proved it.
     /// `false` (ask the host) otherwise.
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     #[inline]
     pub(crate) fn regexp_pristine_mirrored(&self, handle: Handle, need: u32) -> bool {
         let Some((proto, epoch, keys, swaps)) = &self.regexp_proof_mirror else {
@@ -557,7 +558,7 @@ impl Realm {
     /// and holding no named group: then whether the RegExp is global or
     /// sticky. `None` when that is not known.
     #[cfg(feature = "regex")]
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     #[inline]
     pub(crate) fn regexp_ascii_never(&self, handle: Handle, subject: Handle) -> Option<bool> {
         let Some(Cell::RegExp { compiled, .. }) = self.heap.get(handle) else {

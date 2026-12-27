@@ -644,8 +644,10 @@ pub struct Interp {
     subject_units_cache: [Option<(u64, alloc::rc::Rc<Vec<u16>>)>; 2],
     /// The reusable code-unit buffer of the one-step string/RegExp
     /// operations (see `regexp::Subject`).
+    #[cfg_attr(not(feature = "regex"), allow(dead_code))]
     lean_units: Vec<u16>,
     /// The match spans buffer of the one-step RegExp operations, reused.
+    #[cfg_attr(not(feature = "regex"), allow(dead_code))]
     lean_spans: Vec<Option<(usize, usize)>>,
     /// `RegExpExec`'s `Get(R, "exec")` memo (see `regexp_exec_method`).
     regexp_exec_lookup: crate::realm::builtins_fast::MethodSiteCache,
@@ -3321,7 +3323,7 @@ mod host_roots;
 mod host_scope;
 #[cfg(feature = "host")]
 mod inspect_probe;
-#[cfg(feature = "std")]
+#[cfg(feature = "host")]
 pub(crate) use agent::AgentCanceller;
 pub use host_scope::{HostScope, Local};
 pub use script_decls::ScriptDecls;
@@ -3339,9 +3341,9 @@ mod json;
 mod json_msg;
 mod json_parse;
 mod method_dispatch;
+pub(crate) use dataview_fast::{DvAccess, dataview_fast, dv_access_any};
 #[cfg(all(feature = "jit", jit_native))]
-pub(crate) use dataview_fast::dv_view_facts;
-pub(crate) use dataview_fast::{DvAccess, dataview_fast, dv_access_any, dv_access_for};
+pub(crate) use dataview_fast::{dv_access_for, dv_view_facts};
 #[cfg(all(feature = "module", feature = "std"))]
 pub mod module;
 mod native_dispatch;
@@ -3411,6 +3413,7 @@ struct CreatedRealm {
     this_value: Option<NanBox>,
     /// A `node:vm` context made with `microtaskMode: 'afterEvaluate'`: the
     /// promise jobs a script run in it queues run right after it.
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     own_jobs: bool,
     /// The object that names this realm to JS by its index: the
     /// `$262.createRealm()` realm object or the `ShadowRealm` instance. While
@@ -3797,6 +3800,7 @@ impl Interp {
     /// ASCII `key`, registering it on first use (what the script-visible
     /// `Symbol.for` does, minus the `ToString` of its argument).
     #[cfg(feature = "std")]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn symbol_for(&mut self, key: &str) -> NanBox {
         let key = crate::realm::user_key_wtf8_owned(key.as_bytes().to_vec());
         if let Some(s) = self.symbol_registry.get(&key) {
@@ -3812,6 +3816,7 @@ impl Interp {
     /// fresh symbol-keyed property of an ordinary object `obj` a host
     /// installer owns: non-writable, non-enumerable, configurable.
     #[cfg(feature = "std")]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn define_symbol_constant(&mut self, obj: Handle, sym: NanBox, value: NanBox) {
         let key = self.member_key(sym);
         self.realm.set_property(obj, &key, value);
@@ -9722,8 +9727,8 @@ pub(crate) fn already_normalized(s: &str, form: &str) -> bool {
 /// `[st, en)` and re-encodes it to WTF-8 bytes (lone surrogates preserved). The
 /// native regex subject model is UTF-16 code units, so match/capture spans index
 /// this buffer directly (RE-7: the subject is collected once per operation). Also
-/// used by the spec-string-method (`@@split`/`@@replace`) builders, which exist
-/// without the `regex` feature, so it is not feature-gated.
+/// used by the spec-string-method (`@@split`/`@@replace`) builders.
+#[cfg_attr(not(feature = "regex"), allow(dead_code))]
 fn u16_slice(units: &[u16], st: usize, en: usize) -> alloc::vec::Vec<u8> {
     let st = st.min(units.len());
     let en = en.min(units.len()).max(st);

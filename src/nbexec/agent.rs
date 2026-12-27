@@ -52,6 +52,7 @@ enum AsyncPark {
 /// Stops one agent's blocking `Atomics.wait` from another thread (see
 /// [`Interp::agent_canceller`]).
 #[cfg(feature = "std")]
+#[cfg_attr(not(feature = "host"), allow(dead_code))]
 #[derive(Clone)]
 pub(crate) struct AgentCanceller {
     pool: alloc::sync::Arc<super::agent_pool::AgentPool>,
@@ -59,6 +60,7 @@ pub(crate) struct AgentCanceller {
 }
 
 #[cfg(feature = "std")]
+#[cfg_attr(not(feature = "host"), allow(dead_code))]
 impl AgentCanceller {
     /// Makes the agent's current and future waits return at once.
     pub(crate) fn cancel(&self) {
@@ -201,6 +203,7 @@ impl Interp {
     /// another thread; a no-op once joined. Returns this agent's id in the
     /// pool.
     #[cfg(feature = "std")]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn join_host_agents(&mut self) -> usize {
         if self.agent.pool.is_some() {
             return self.agent.id;
@@ -219,6 +222,7 @@ impl Interp {
     /// Whether this interpreter is an agent of a scheduler.
     #[cfg(feature = "std")]
     #[must_use]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn in_agent_pool(&self) -> bool {
         self.agent.pool.is_some()
     }
@@ -226,6 +230,7 @@ impl Interp {
     /// Runs `f` (a host's blocking wait outside JS: its event loop's poll)
     /// with the baton released, so the other agents run meanwhile.
     #[cfg(feature = "std")]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn agent_blocking<R>(&self, f: impl FnOnce() -> R) -> R {
         let Some(pool) = &self.agent.pool else {
             return f();
@@ -238,6 +243,7 @@ impl Interp {
 
     /// This host agent's thread is ending: leave the scheduler.
     #[cfg(feature = "std")]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn leave_host_agents(&mut self) {
         if let Some(pool) = self.agent.pool.take() {
             pool.leave(self.agent.id);
@@ -248,6 +254,7 @@ impl Interp {
     /// A handle that stops this agent's blocking waits from another thread
     /// (`worker.terminate()`): `None` until it joined a scheduler.
     #[cfg(feature = "std")]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn agent_canceller(&self) -> Option<AgentCanceller> {
         Some(AgentCanceller {
             pool: self.agent.pool.clone()?,
@@ -259,6 +266,7 @@ impl Interp {
     /// scheduler (a host's event loop then polls them).
     #[cfg(feature = "std")]
     #[must_use]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub(crate) fn has_pool_waiters(&self) -> bool {
         !self.agent.pool_waiters.is_empty()
     }

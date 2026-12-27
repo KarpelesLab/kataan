@@ -104,8 +104,17 @@ impl Interp {
     /// Whether `v` is a module namespace object.
     #[must_use]
     pub(crate) fn is_module_namespace(&self, v: NanBox) -> bool {
-        v.as_handle()
-            .is_some_and(|h| self.module_namespaces.contains_key(&h))
+        #[cfg(all(feature = "module", feature = "std"))]
+        let found = v
+            .as_handle()
+            .is_some_and(|h| self.module_namespaces.contains_key(&h));
+        // Without the module loader there are no namespace objects.
+        #[cfg(not(all(feature = "module", feature = "std")))]
+        let found = {
+            let _ = v;
+            false
+        };
+        found
     }
 
     /// Whether the function `v` is an async function / a generator function

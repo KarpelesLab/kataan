@@ -57,7 +57,7 @@ use name_set::{NameSet, NameSink};
 mod fresh_lit;
 mod global_mirror;
 mod global_obj;
-#[cfg(jit_native)]
+#[cfg(all(feature = "jit", jit_native))]
 pub(crate) use global_mirror::plan_body as plan_global_mirrors;
 #[cfg(all(feature = "jit", jit_native))]
 mod await_fast;
@@ -6630,7 +6630,7 @@ impl TierSlot {
     }
 
     /// Whether the function tiered up (has an optimized body).
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     fn has_body(&self) -> bool {
         self.0.try_borrow().is_ok_and(|t| t.body.is_some())
     }
@@ -10696,6 +10696,7 @@ pub(crate) fn jit_stack_collection_roots(roots: &mut Vec<Handle>) {
 
 /// Notes in the thread's JIT register stack that legacy `f.caller` /
 /// `f.arguments` reads became reachable (`crate::legacy_reach::note`).
+#[cfg(feature = "std")]
 pub(crate) fn jit_stack_note_legacy() {
     #[cfg(all(feature = "jit", jit_native))]
     jit_tier::note_legacy_reachable();

@@ -33,6 +33,7 @@ mod concat_fast;
 pub(crate) mod date_fields;
 mod fn_chain;
 mod forin_cache;
+#[cfg(feature = "std")]
 mod fork;
 mod template;
 pub use fn_chain::FnChain;
@@ -748,13 +749,13 @@ pub struct Realm {
     /// proved there, and the cell-swap count. Lets the VM recheck the proof
     /// without crossing to the host
     /// ([`regexp_pristine_mirrored`](Realm::regexp_pristine_mirrored)).
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) regexp_proof_mirror: Option<RegexpProofMirror>,
     /// The realm (`running_realm`'s numbering) the mirrored proof was made
     /// in, the only one it serves: a RegExp's protocol is proved there on
     /// that realm's intrinsics, and what the lean paths make is made with
     /// the running realm's.
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) regexp_proof_mirror_realm: u32,
     /// The `[[Prototype]]` of a Promise cell that carries no `native_protos`
     /// entry, as [`regexp_default_proto`](Realm::regexp_default_proto) is a
@@ -1722,6 +1723,7 @@ impl Realm {
     /// Creates an empty realm with the given resource [`Limits`](crate::limits::Limits).
     #[must_use]
     pub fn with_limits(limits: crate::limits::Limits) -> Self {
+        #[cfg_attr(not(feature = "std"), allow(unused_mut))]
         let mut heap = Heap::new();
         // `KATAAN_GC_VERIFY=1` keeps swept objects alive and counts any later use
         // of one, turning an incomplete root set into an observable (and safe)
@@ -3900,7 +3902,7 @@ impl Realm {
     /// data properties. `false` for any other cell.
     #[must_use]
     #[cfg(test)]
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) fn array_is_side_free(&self, handle: Handle) -> bool {
         matches!(self.heap.get(handle), Some(Cell::Array(a)) if !a.has_side_state())
     }
@@ -4376,7 +4378,7 @@ impl Realm {
     /// flat all-ASCII string's in-range integer index whose one-unit string
     /// is already interned (`interned_unit_string`). Reads the heap only;
     /// `None` leaves the read to the general path, which answers the same.
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     #[inline]
     pub(crate) fn string_index_interned(&self, handle: Handle, n: f64) -> Option<Handle> {
         let rope = self.heap.get(handle)?.as_str()?;
@@ -4473,7 +4475,7 @@ impl Realm {
     /// [`unit_string`](Self::unit_string) when it allocates nothing: the
     /// interned string of a unit below 256 that is still the table's (as that
     /// function revalidates it). `None` otherwise.
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) fn interned_unit_string(&self, unit: u16) -> Option<Handle> {
         let i = usize::from(unit);
         if i >= 256 {
@@ -7283,6 +7285,7 @@ impl Realm {
                 (**s == *source && **f == *flags)
                     .then(|| (s.clone(), f.clone(), builtins_fast::memo_program(p)))
             });
+        #[cfg_attr(not(feature = "regex"), allow(unused_variables))]
         let (source, flags, program) = match hit {
             Some(hit) => hit,
             None => {
@@ -7374,7 +7377,7 @@ impl Realm {
     /// the object to no code and leaves it owning no property — so nothing
     /// holds it but that call's dead argument register. (Taking it again
     /// resets its `lastIndex`.) A full pool keeps what it has.
-    #[cfg_attr(not(jit_native), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) fn regexp_lend_return(&mut self, re: NanBox) {
         let Some(raw) = re.as_handle() else {
             return;
@@ -7548,6 +7551,7 @@ impl Realm {
     /// or another array emptied it (so compiled code's next read of it
     /// finds it there).
     #[inline]
+    #[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
     pub(crate) fn relink_aux(&mut self, handle: Handle) {
         if self.aux_link_of(handle).is_none()
             && let Some(&aux) = self.aux_props.get(&handle.to_raw())

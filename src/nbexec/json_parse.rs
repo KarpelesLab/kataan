@@ -222,6 +222,7 @@ enum JsonStr {
 impl Interp {
     /// `JSON.parse(text)` with no reviver: the whole text must be one JSON
     /// value plus optional whitespace.
+    #[cfg_attr(not(all(feature = "module", feature = "std")), allow(dead_code))]
     pub(crate) fn json_parse_text(&mut self, text: &str) -> Result<NanBox, ExecError> {
         self.json_parse_wtf8(text.as_bytes())
     }

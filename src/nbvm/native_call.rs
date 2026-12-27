@@ -149,6 +149,7 @@ enum FastOp {
     /// …), whose loop runs in the VM (`array_hof`).
     ArrayHof(super::array_hof::Hof),
     /// `Number.prototype.toFixed` on a Number primitive.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     NumToFixed,
     /// `Number.prototype.toString` on a Number primitive.
     NumToString,
@@ -390,7 +391,7 @@ impl NativeSite {
 
 /// The bits of `%Function.prototype.call%` when the site `cache` resolved
 /// its method to it (as [`try_call`] serves it).
-#[cfg_attr(not(jit_native), allow(dead_code))]
+#[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
 pub(super) fn fn_call_method(cache: &PropertyCache) -> Option<u64> {
     cache
         .native

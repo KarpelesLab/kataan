@@ -142,7 +142,7 @@ const fn stamp_may_recur(stamp: u64, now: u64) -> bool {
 /// The address of the global binding epoch counter, which compiled code reads
 /// with a plain load (an `AtomicU64` has `u64`'s layout).
 #[must_use]
-#[cfg_attr(not(jit_native), allow(dead_code))]
+#[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
 pub(crate) fn global_binding_epoch_addr() -> usize {
     GLOBAL_BINDING_EPOCH.addr()
 }

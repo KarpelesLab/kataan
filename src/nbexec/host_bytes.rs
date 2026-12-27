@@ -275,9 +275,11 @@ impl Ctx<'_> {
     pub fn copy_bytes(&self, v: NanBox) -> Option<Vec<u8>> {
         self.with_bytes(v, <[u8]>::to_vec)
     }
+}
 
-    // ---- crate-internal helpers for the host's `Buffer` / `node:crypto` ----
-
+/// Crate-internal helpers for the host's `Buffer` / `node:crypto`.
+#[cfg_attr(not(feature = "host"), allow(dead_code))]
+impl Ctx<'_> {
     /// `(ArrayBuffer, byteOffset, byteLength)` of a typed array or `DataView`.
     pub(crate) fn view_parts(&self, v: NanBox) -> Option<(NanBox, usize, usize)> {
         let w = self.interp.byte_window(v)?;

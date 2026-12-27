@@ -1,5 +1,5 @@
 use super::*;
-#[cfg(not(feature = "std"))]
+#[cfg(all(feature = "intl", not(feature = "std")))]
 use crate::common::FloatExt;
 
 /// The storage key of an `Intl` object's internal slot `[[name]]`: an
@@ -284,6 +284,7 @@ crate::strtab::str_table! {
 /// `hanidec` renders with CJK ideographs (`一二三`), which Unicode classes as
 /// ordinary letters, not digits. Latin digits are always accepted too, since a
 /// probe may come back un-substituted.
+#[cfg(feature = "intl")]
 fn is_digit_of_numbering_system(nu: &str, c: char) -> bool {
     if c.is_ascii_digit() {
         return true;

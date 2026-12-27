@@ -108,8 +108,10 @@ fn str_arg(cx: &mut Ctx<'_>, args: &[NanBox], i: usize) -> Result<String, NanBox
     }
 }
 
-// Buffer lives in `super::buffer`; these re-exports keep the older paths.
+// Buffer lives in `super::buffer`; these re-exports keep the older paths
+// (`child`, `dgram`, `net`: all need the module loader).
 use super::buffer::hexval;
+#[cfg(feature = "module")]
 pub(crate) use super::buffer::{make_buffer, read_bytes};
 
 // ===========================================================================

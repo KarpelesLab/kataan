@@ -110,6 +110,7 @@ impl Interp {
     /// Appends `ToString(v)`'s WTF-8 bytes to `out` (joining a surrogate pair
     /// split across the boundary): a string's own bytes, borrowed, else the
     /// full `ToString`.
+    #[cfg_attr(not(feature = "regex"), allow(dead_code))]
     pub(crate) fn append_to_string_bytes(
         &mut self,
         out: &mut Vec<u8>,
@@ -571,6 +572,7 @@ impl Interp {
     /// `this_val` a RegExp owning nothing but its `lastIndex` slot whose
     /// `Get(R, "exec")` reads the running realm's intrinsic `exec`
     /// (`VmHost::call_regexp_method`), which `test` need not prove again.
+    #[cfg_attr(not(feature = "regex"), allow(unused_variables))]
     pub(crate) fn regexp_proto_dispatch(
         &mut self,
         method: Option<RxMethod>,
@@ -1044,6 +1046,7 @@ impl Interp {
     /// throws a TypeError when `lastIndex` is non-writable, regardless of the
     /// caller's strictness (this is the abstract operation the `@@match`/`@@split`/
     /// `RegExpBuiltinExec` algorithms use, not the user-facing `re.lastIndex = v`).
+    #[cfg_attr(not(feature = "regex"), allow(dead_code))]
     fn set_last_index(&mut self, h: Handle, n: usize) -> Result<(), ExecError> {
         // Without a user descriptor the cell's own slot is the property, and
         // a non-negative integer is stored as itself.
@@ -1056,6 +1059,7 @@ impl Interp {
 
     /// As [`set_last_index`](Self::set_last_index) but with an arbitrary value (the
     /// `@@search` save/restore preserves a non-integer/object `lastIndex`).
+    #[cfg_attr(not(feature = "regex"), allow(dead_code))]
     fn set_last_index_value(&mut self, h: Handle, v: NanBox) -> Result<(), ExecError> {
         if self.realm.regex_aux_last_index_defined(h)
             && (self.realm.property_is_readonly(h, "lastIndex") || self.realm.is_frozen(h))
@@ -1106,6 +1110,7 @@ impl Interp {
 
     /// [`regexp_exec_outcome`](Self::regexp_exec_outcome) once `Get(R, "exec")`
     /// has produced `exec`.
+    #[cfg_attr(not(feature = "regex"), allow(unused_variables))]
     fn regexp_exec_outcome_with(
         &mut self,
         r: NanBox,
