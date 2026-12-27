@@ -1,0 +1,56 @@
+--- nothing granted
+execArgv [
+  '--permission',
+  '--allow-fs-read=<dir>/scopes-child.js'
+]
+has child false, worker false, wasi false, addon false, fs.read false, fs.write false
+spawn: ERR_ACCESS_DENIED "ChildProcess" "" "Access to this API has been restricted"
+spawnSync: ERR_ACCESS_DENIED "ChildProcess" "" "Access to this API has been restricted"
+exec: ERR_ACCESS_DENIED "ChildProcess" "" "Access to this API has been restricted"
+execSync: ERR_ACCESS_DENIED "ChildProcess" "" "Access to this API has been restricted"
+execFile: ERR_ACCESS_DENIED "ChildProcess" "" "Access to this API has been restricted"
+execFileSync: ERR_ACCESS_DENIED "ChildProcess" "" "Access to this API has been restricted"
+fork: ERR_ACCESS_DENIED "ChildProcess" "" "Access to this API has been restricted"
+spawn(123), checked first: ERR_INVALID_ARG_TYPE
+new Worker: ERR_ACCESS_DENIED "WorkerThreads" "" "Access to this API has been restricted"
+new Worker(123), checked first: ERR_INVALID_ARG_TYPE
+new WASI: ERR_ACCESS_DENIED "WASI" "" "Access to this API has been restricted"
+new WASI bad version, checked first: ERR_INVALID_ARG_VALUE
+process.binding: ERR_ACCESS_DENIED "" "" "process.binding"
+process.dlopen: ERR_DLOPEN_DISABLED
+the entry script itself: ok
+its directory: ERR_ACCESS_DENIED "FileSystemRead" "<dir>" "Access to this API has been restricted"
+--- everything but the file system granted
+has child true, worker true, wasi true, addon false, fs.read false, fs.write false
+new WASI: ok
+process.binding: ERR_ACCESS_DENIED "" "" "process.binding"
+process.dlopen: ERR_DLOPEN_FAILED
+read outside the grants: ERR_ACCESS_DENIED "FileSystemRead" "<root>/secret" "Access to this API has been restricted"
+spawned child: process.permission is undefined
+warning SecurityWarning: The flag --allow-addons must be used with extreme caution. It could invalidate the permission model.
+warning SecurityWarning: The flag --allow-child-process must be used with extreme caution. It could invalidate the permission model.
+warning SecurityWarning: The flag --allow-wasi must be used with extreme caution. It could invalidate the permission model.
+warning SecurityWarning: The flag --allow-worker must be used with extreme caution. It could invalidate the permission model.
+forked child: object true ERR_ACCESS_DENIED FileSystemRead ["--permission","--allow-fs-read=<dir>","--allow-worker","--allow-wasi","--allow-child-process","--allow-addons"]
+forked child exit 0
+worker: object true ERR_ACCESS_DENIED FileSystemRead 6
+worker exit 0
+worker of a file not granted: error Access to this API has been restricted
+worker of a file not granted: exit 1
+--- a comma in a lone flag
+has fs.read <dir>/x true
+has fs.read /a,/b false
+has fs.read /a false
+warning Warning: The --allow-fs-read CLI flag has changed. Passing a comma-separated list of paths is no longer valid. Documentation can be found at https://nodejs.org/api/permissions.html#file-system-permissions
+warning Warning: The --allow-fs-write CLI flag has changed. Passing a comma-separated list of paths is no longer valid. Documentation can be found at https://nodejs.org/api/permissions.html#file-system-permissions
+--- commas with two flags
+has fs.read <dir>/x true
+has fs.read /a,/b true
+has fs.read /a true
+--- the experimental spelling
+execArgv [
+  '--experimental-permission',
+  '--allow-fs-read=<dir>/scopes-child.js'
+] object
+--- no --permission
+execArgv [ '--allow-child-process', '--allow-worker' ] undefined

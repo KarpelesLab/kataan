@@ -1,0 +1,59 @@
+--- an entry file not granted
+exit 1
+stderr has "Access to this API has been restricted": true
+stderr has "code: 'ERR_ACCESS_DENIED'": true
+stderr has "permission: 'FileSystemRead'": true
+stderr has "resource: '<mods>/entry.js'": true
+--- a relative entry file not granted
+exit 1
+stderr has "resource: '<mods>/entry.js'": true
+--- the entry granted alone
+require ./b: ERR_ACCESS_DENIED FileSystemRead <mods>/b.js
+require ./b.js: ERR_ACCESS_DENIED FileSystemRead <mods>/b.js
+require ./data.json: ERR_ACCESS_DENIED FileSystemRead <mods>/data.json
+require ./nope: MODULE_NOT_FOUND
+import ./e.mjs: Access to this API has been restricted
+exit 0
+--- the entry and b.js granted
+require ./b: "b"
+require ./b.js: "b"
+require ./data.json: ERR_ACCESS_DENIED FileSystemRead <mods>/data.json
+require ./nope: MODULE_NOT_FOUND
+import ./e.mjs: Access to this API has been restricted
+exit 0
+--- the whole directory granted
+require ./b: "b"
+require ./b.js: "b"
+require ./data.json: {"data":1}
+require ./nope: MODULE_NOT_FOUND
+import ./e.mjs: e
+exit 0
+--- an ES module importing a file not granted
+exit 1
+stderr has "Access to this API has been restricted": true
+--- an ES module and its import granted
+main.mjs imported e
+exit 0
+--- -e needs no grant
+object false
+exit 0
+--- a start-up warning, the program touching nothing
+exit 0
+stderr has "SecurityWarning: The flag --allow-worker must be used with extreme caution. It could invalidate the permission model.": true
+--- --allow-fs-read without --permission
+exit 1
+stderr has "ERR_MISSING_OPTION": true
+stderr has "--permission is required": true
+--- --allow-fs-write without --permission
+exit 1
+stderr has "ERR_MISSING_OPTION": true
+--- --allow-fs-read= without a path
+exit 9
+stderr has "--allow-fs-read= requires an argument": true
+--- --no-permission after --permission
+require ./b: "b"
+require ./b.js: "b"
+require ./data.json: {"data":1}
+require ./nope: MODULE_NOT_FOUND
+import ./e.mjs: e
+exit 0

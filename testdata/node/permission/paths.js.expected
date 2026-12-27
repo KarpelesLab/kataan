@@ -1,0 +1,110 @@
+--- read: a directory
+  has(fs.read, "d") true, stat ok
+  has(fs.read, "d/") true, stat ok
+  has(fs.read, "d/f.txt") true, stat ok
+  has(fs.read, "d/sub/g.txt") true, stat ok
+  has(fs.read, "d/nonexistent") true, stat throws ENOENT: ENOENT: no such file or directory, stat 'd/nonexistent'
+  has(fs.read, "dfoo") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d2/h.txt") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, ".") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d/link") true, stat ok
+  has(fs.read, "d/dlink/o.txt") true, stat ok
+  has(fs.read, "other/o.txt") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d/../d2/h.txt") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d/sub/../f.txt") true, stat ok
+  has(fs.read, "d//sub/./g.txt") true, stat ok
+--- read: a directory, trailing separator
+  has(fs.read, "d") true, stat ok
+  has(fs.read, "d/f.txt") true, stat ok
+  has(fs.read, "dfoo") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+--- read: a file
+  has(fs.read, "d/f.txt") true, stat ok
+  has(fs.read, "d/f.txt/") true, stat throws ENOTDIR: ENOTDIR: not a directory, stat 'd/f.txt/'
+  has(fs.read, "d/f.txtx") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d/f.tx") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d/f.txt/x") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d/f.txt/..") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+--- read: a missing path
+  has(fs.read, "nx") true, stat throws ENOENT: ENOENT: no such file or directory, stat 'nx'
+  has(fs.read, "nx/") true, stat throws ENOENT: ENOENT: no such file or directory, stat 'nx/'
+  has(fs.read, "nx/a") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "nxa") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+--- read: a missing path with /*
+  has(fs.read, "nx") true, stat throws ENOENT: ENOENT: no such file or directory, stat 'nx'
+  has(fs.read, "nx/") true, stat throws ENOENT: ENOENT: no such file or directory, stat 'nx/'
+  has(fs.read, "nx/a") true, stat throws ENOENT: ENOENT: no such file or directory, stat 'nx/a'
+  has(fs.read, "nxa") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+--- read: a prefix wildcard
+  has(fs.read, "d") true, stat ok
+  has(fs.read, "d/f.txt") true, stat ok
+  has(fs.read, "d2/h.txt") true, stat ok
+  has(fs.read, "dx") true, stat throws ENOENT: ENOENT: no such file or directory, stat 'dx'
+  has(fs.read, "other/o.txt") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, ".") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+--- read: a wildcard mid-path
+  has(fs.read, "d/f.txt") true, stat ok
+  has(fs.read, "d2/h.txt") true, stat ok
+  has(fs.read, "other/o.txt") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+--- read: relative grants
+  has(fs.read, "d/f.txt") true, stat ok
+  has(fs.read, "d2/h.txt") true, stat ok
+  has(fs.read, "d2") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "other/o.txt") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+--- read: the working directory
+  has(fs.read, "") true, stat throws ENOENT: ENOENT: no such file or directory, stat ''
+  has(fs.read, ".") true, stat ok
+  has(fs.read, "./") true, stat ok
+  has(fs.read, "d/f.txt") true, stat ok
+  has(fs.read, "..") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+--- read: a link to a directory
+  has(fs.read, "d/dlink/o.txt") true, stat ok
+  has(fs.read, "other/o.txt") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d/dlink") true, stat ok
+--- read: two grants
+  has(fs.read, "d/sub/g.txt") true, stat ok
+  has(fs.read, "d/f.txt") true, stat ok
+  has(fs.read, "d") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+  has(fs.read, "d/f.txtx") false, stat throws ERR_ACCESS_DENIED FileSystemRead
+--- read: everything
+  has(fs.read, "/") true, stat ok
+  has(fs.read, "d") true, stat ok
+  has(fs.read, "") true, stat throws ENOENT: ENOENT: no such file or directory, stat ''
+  has(fs.read, "relative/x") true, stat throws ENOENT: ENOENT: no such file or directory, stat 'relative/x'
+  has(fs.read) true
+--- read: the root
+  has(fs.read, "<root>/other/o.txt") true, stat ok
+  has(fs.read, "d") true, stat ok
+  has(fs.read) true
+--- write and fs
+  has(fs.write, "d/sub/g.txt") true
+  has(fs.write, "d/f.txt") false
+  has(fs, "d/sub/g.txt") false
+  has(fs, "d/f.txt") false
+  has(fs.read, "d/sub") true
+  has(fs.write, "d/sub") true
+  writeFileSync d/sub/new ok
+  writeFileSync d/new throws ERR_ACCESS_DENIED FileSystemWrite
+  mkdirSync d/sub/x/y/z true
+  has("fs", "/") false
+  has("fs.read", "/") false
+  has("fs.write", "/") false
+  has("child", "/") false
+  has("worker", "/") false
+  has("wasi", "/") false
+  has("addon", "/") false
+  has("inspector", "/") false
+  has("net", "/") false
+  has("foo", "/") false
+  has("", "/") false
+  has("FS.READ", "/") false
+  has(fs.read, null) false
+  has(fs.read, undefined) false
+  has(fs.read, Buffer d/f.txt) true
+  has() throws ERR_INVALID_ARG_TYPE: The "scope" argument must be of type string. Received undefined
+  has(1) throws ERR_INVALID_ARG_TYPE: The "scope" argument must be of type string. Received type number (1)
+  has(fs.read, 1) throws ERR_INVALID_ARG_TYPE: The "reference" argument must be of type string. Received type number (1)
+  has(fs.read, URL) throws ERR_INVALID_ARG_TYPE: The "reference" argument must be of type string. Received an instance of URL
+  has(fs.read, {}) throws ERR_INVALID_ARG_TYPE: The "reference" argument must be of type string. Received an instance of Object
+  process.permission: false true false | has | has 2 | frozen false
+  has: true true true
