@@ -654,8 +654,8 @@ mod tests {
         let dir = dir.to_string_lossy();
         let dir = dir.trim_end_matches('/');
         // An existing directory grants itself and what is under it.
-        let g = grant(&[&dir], "/");
-        assert!(g.allows(&dir));
+        let g = grant(&[dir], "/");
+        assert!(g.allows(dir));
         assert!(g.allows(&alloc::format!("{dir}/x/y")));
         assert!(!g.allows(&alloc::format!("{dir}x")));
         assert!(!g.covers_everything());
