@@ -11686,12 +11686,11 @@ impl JitFunction {
             .iter()
             .enumerate()
             .map(|(i, o)| match *o {
-                GenericOp::GetMethod { call, obj, .. }
+                GenericOp::GetMethod { call, .. }
                     if looped(i)
                         && call_sites.get(call as usize).is_some_and(|p| !p.is_null())
                         && matches!(bytecode.get(i), Some(crate::nbvm::Op::GetProp { key, .. })
-                            if !store_keys.may_store(key))
-                        && !gelim::varies_per_iteration(bytecode, i, obj) =>
+                            if !store_keys.may_store(key)) =>
                 {
                     n_gm += 1;
                     Some(n_gm - 1)
