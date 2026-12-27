@@ -37,9 +37,9 @@ them (`ROADMAP §4.5`); a closed section keeps its number in §1.
 >
 > **Next:**
 >
-> 1. The switch audit (§5.1, *Measurement*): keep each `KATAAN_*`
->    optimization only if a suite program gains from it, and remove the flat
->    ones before adding more JIT code.
+> 1. Decide the audit's borderline switches (§5.1, *Measurement*): kept
+>    until then, each either gains under 0.3% on one program, helps only code
+>    size, or serves a case no suite program reaches.
 > 2. aarch64's gap (§5.1, *aarch64*): nbody_like takes 3.6× x86-64's
 >    instructions (the numeric tier's field facts), and richards_like,
 >    method_calls, fib and closures take 1.9–2.4×.
@@ -542,19 +542,24 @@ cache was tried and reverted for its O(n²) memory.
 
 **Measurement**
 
-- **Audit the switchable optimizations.** About 250 `KATAAN_*` switches turn an
-  optimization off: over 200 `KATAAN_JIT_*` (aarch64 ones included) and some 50
-  others (`KATAAN_RX_*`, `KATAAN_AWAIT_*`, `KATAAN_STR_*`, …); configuration and
-  debugging knobs (`KATAAN_JIT`, `KATAAN_JIT_LOG`, `KATAAN_GC_*`,
-  `KATAAN_CACHE_*`, `KATAAN_TEST_*`) are out of scope. Measure each on and off
-  over the 46 programs of `bench/js`, `js2`, `js3` and `js4` (callgrind
-  instructions on x86-64, qemu guest instructions for the aarch64 ones). A
-  switch stays only if it measurably helps at least one suite program beyond
-  noise and regresses none; a flat one is removed with its code and its switch;
-  a borderline one, where only a microbenchmark gains, goes to the user. This is
-  a standing rule (§0): rerun the audit when the suites change. First known
-  candidate: x86-64 allocation sinking (`src/jit/sink.rs`, ~1,500 lines;
-  `bench/js` 10.238G instructions with it, 10.235G without).
+- **The switch audit** is a standing rule (§0): rerun it when the suites
+  change. It last ran on 2026-12-27, over 257 switches × 46 programs on both
+  ISAs; the removal commits' messages give the method and the numbers. The
+  switches below await a decision, and are kept until then:
+  - **0.1–0.3% on one program:** `JIT_CONCAT` (`template` +0.23%),
+    `RX_TAILRUN` (`textpipe` +0.23%, aarch64 +0.16%), `LITINTERN` (`eventsim`
+    +0.18%; on aarch64 `jsonround` is 0.62% faster without it),
+    `DIRECT_DEFINE` (`template` +0.17%), `UNIT_CASE` (aarch64 `textpipe`
+    +0.18%), `IDENTSUB` (`minilang` +0.19%), `POSTOOL` (`objchurn` +0.28%,
+    inside that program's noise).
+  - **Code size or layout only**, which instruction counts cannot see:
+    `CALLCOLD`, `GUARDCOLD`, `EPOCHSUB`.
+  - **Flat because no suite program reaches the case:** `FARADD` (~450 lines),
+    `XREALM` (~670), `SHARED` (~320), `SWITCH_NUM` / `JIT_SWITCHNUM` /
+    `SWITCH_TREE` (~520, guarded by a scaling test), `FNDECL_SHARE`,
+    `REALM_TEMPLATE` / `REALM_BOOT` (~1,470; they pay from the second realm
+    or interpreter on). `NUMNEST` is flat too, but removing it may leave ~100
+    lines of nest-entry code dead.
 - **Record node figures for `bench/js2` and `js3`** (`bench/run2.sh`; js3 has
   no script, but `BENCH_DIR=bench/js3 bench/run.sh` works), and re-run the
   `bench/js` steady state (last done 2026-11-05) and `bench/run4.sh`.
@@ -722,8 +727,8 @@ copied from a template)
   tail calls (`inline::untail`); the pre-initialised `new` (x86-64's `PreInit`;
   the fresh adds leave ~15 an add); a far array's growth past the pooled part's
   one value (a helper call).
-- **Allocation sinking:** port it only if it shows a suite gain. On x86-64 it
-  shows none (see the audit above).
+- **Allocation sinking:** x86-64's pays on `js2/raytrace` (10.4% slower
+  without it), so a port is worth measuring there.
 
 ### 5.2 Regex throughput
 
