@@ -9475,14 +9475,6 @@ fn int_math_proof_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_INTMATH").is_none_or(|v| v != "0"))
 }
 
-/// Whether the invariant prefixes ([`plan_licm`]) of loops that have loops
-/// inside them are run once per entry too: unless `KATAAN_JIT_OUTERLICM=0`.
-/// Read once.
-fn outer_licm_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_OUTERLICM").is_none_or(|v| v != "0"))
-}
-
 /// Whether the row fills ([`Region::fills`]) are made (with
 /// [`licm_enabled`]): unless `KATAAN_JIT_ROWFILL=0`. Read once.
 fn rowfill_enabled() -> bool {
@@ -10894,8 +10886,8 @@ fn licm_quiet_op(op: &Op) -> bool {
     )
 }
 
-/// The **invariant prefixes** ([`Licm`]) of the loops `loops` (a region's
-/// own and its inner ones): from each header on, while no branch lands in
+/// The **invariant prefixes** ([`Licm`]) of the innermost loops among
+/// `loops` (a region's own and its inner ones): from each header on, while no branch lands in
 /// between, ops that compute a value from registers the loop does not write
 /// (or that the prefix computed before) — constants, copies, `+ - *`, and
 /// element and `.length` reads when no op of the loop writes heap state
@@ -10914,15 +10906,10 @@ fn plan_licm(
     let (mut d, mut u) = (Vec::new(), Vec::new());
     let mut out = Vec::new();
     for &(h, e) in loops {
-        // (An outer loop's too, unless `KATAAN_JIT_OUTERLICM=0`: an entry at
-        // the header of a loop inside it, from the plain copy, skips its
-        // prefix, so that entry loads the prefix's registers, which the
-        // copy computed in this iteration of the outer loop and no op of
-        // the loop writes again, `int32::NumGen::int_inner_entry`.)
-        if !outer_licm_enabled()
-            && loops
-                .iter()
-                .any(|&(h2, e2)| (h2, e2) != (h, e) && h <= h2 && e2 <= e)
+        // (Innermost loops only.)
+        if loops
+            .iter()
+            .any(|&(h2, e2)| (h2, e2) != (h, e) && h <= h2 && e2 <= e)
         {
             continue;
         }

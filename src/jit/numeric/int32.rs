@@ -3674,20 +3674,10 @@ impl NumGen {
             .iter()
             .find(|x| x.0 == h)
             .map_or(&[], |x| x.1.as_slice());
-        // (And the invariant prefixes' registers of the loops around `h`,
-        // whose prefixes this entry skips: their every op the copy ran in
-        // this iteration of those loops, `plan_licm`.)
-        let outer = |r: u16| {
-            rg.licm
-                .iter()
-                .any(|l| l.head < h && h <= l.end && l.regs.contains(&r))
-        };
         let ints: Vec<(u16, IK)> = p
             .slots
             .iter()
-            .filter(|s| {
-                s.start <= h && h <= s.end && (s.carried || live.contains(&s.reg) || outer(s.reg))
-            })
+            .filter(|s| s.start <= h && h <= s.end && (s.carried || live.contains(&s.reg)))
             .map(|s| (s.reg, self.slot_ik(s)))
             .collect();
         let dbls: Vec<(u8, u16)> = rg
