@@ -46,10 +46,10 @@ for (let i = 0; i < 2; i++) {
 }
 
 // errors
-try { require('./lib/esm.mjs'); } catch (e) { console.log('require-esm', e.code); }
+console.log('require-esm', require('./lib/esm.mjs').x);
 try { require('does-not-exist'); } catch (e) { console.log('missing', e.code); }
 try { require('node:nonesuch'); } catch (e) { console.log('missing-builtin', e.code); }
-try { require('esm-only'); } catch (e) { console.log('esm-only', e.code); }
+console.log('esm-only', require('esm-only').esmOnly, require('esm-only').__esModule);
 
 // createRequire
 const { createRequire } = require('module');

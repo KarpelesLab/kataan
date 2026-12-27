@@ -38,11 +38,9 @@ fn run(rel: &str) -> String {
     stdout
 }
 
-/// The CommonJS entry exercises the whole `require` surface. Every line but
-/// the `require`-of-ESM ones matches Node 22 (which, unlike this runtime,
-/// loads synchronous ES modules from `require`), and the last two lines
-/// settle in the other order there (Node's dynamic `import()` does file I/O
-/// off the main thread).
+/// The CommonJS entry exercises the whole `require` surface. Every line
+/// matches Node 22, but the last two settle in the other order there (Node's
+/// dynamic `import()` does file I/O off the main thread).
 #[test]
 fn commonjs_entry() {
     let expected = "\
@@ -70,10 +68,10 @@ resolve lib/util.js path node:os
 cache true 1 2 object true
 thrower try 1
 thrower try 2
-require-esm ERR_REQUIRE_ESM
+require-esm 1
 missing MODULE_NOT_FOUND
 missing-builtin ERR_UNKNOWN_BUILTIN_MODULE
-esm-only ERR_REQUIRE_ESM
+esm-only esm-only true
 createRequire legacy-deep legacy
 dynamic-import esm esm-default
 timers ok
@@ -108,7 +106,7 @@ esm-dynamic true true
 fn type_module_package() {
     assert_eq!(
         run("modpkg/main.js"),
-        "type-module helper cjs-in-module-pkg undefined undefined\nrequire-esm ERR_REQUIRE_ESM\nrequire-cjs true\n"
+        "type-module helper cjs-in-module-pkg undefined undefined\nrequire-esm helper\nrequire-cjs true\n"
     );
 }
 
@@ -605,5 +603,30 @@ fn fork_ipc() {
 fn child_stdout_backpressure() {
     let (stdout, stderr, code) = run_env("loop/child-pause.js", &[]);
     assert_eq!(stdout, expected("loop/child-pause.js"), "stderr: {stderr}");
+    assert_eq!(code, Some(0));
+}
+
+// ---------------------------------------------------------- module loading
+
+/// `require()` of an ES module, as Node 22.12+ does it: the namespace (with
+/// `__esModule` added beside a `default` export, or the `"module.exports"`
+/// export), the cache entry, nesting through CommonJS, and the errors —
+/// top-level `await` anywhere in the graph, an evaluation / syntax / link
+/// failure, an import of the CommonJS module still loading.
+#[test]
+fn require_esm() {
+    let (stdout, stderr, code) = run_code("esmreq/main.cjs");
+    assert_eq!(stdout, expected("esmreq/main.cjs"), "stderr: {stderr}");
+    assert_eq!(code, Some(0));
+}
+
+/// `require()` from a CommonJS dependency of the ES module graph being
+/// evaluated: of the entry or of a module not yet run (a cycle), of a new
+/// module importing one not yet run (evaluated then), of one importing the
+/// entry (a cycle).
+#[test]
+fn require_esm_cycles() {
+    let (stdout, stderr, code) = run_code("esmreq/cycle.mjs");
+    assert_eq!(stdout, expected("esmreq/cycle.mjs"), "stderr: {stderr}");
     assert_eq!(code, Some(0));
 }

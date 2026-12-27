@@ -1,0 +1,8 @@
+during.cjs body
+entry Error ERR_REQUIRE_CYCLE_MODULE Cannot require() ES Module ./cycle.mjs in a cycle. (from ./lib/during.cjs)
+pending Error ERR_REQUIRE_CYCLE_MODULE Cannot require() ES Module ./lib/pending.mjs in a cycle. (from ./lib/during.cjs)
+pending body
+via-pending body pending
+via-pending [ 'via' ]
+to-entry Error ERR_REQUIRE_CYCLE_MODULE Cannot import Module ../cycle.mjs in a cycle. (from ./lib/to-entry.mjs)
+cycle.mjs body pending

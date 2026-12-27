@@ -4,20 +4,23 @@
 //!
 //! `require`, `module`, `exports`, `__filename`, `__dirname`, `require.cache`,
 //! `require.resolve`, `require.main` and `module.createRequire` are implemented
-//! by a small JavaScript prelude ([`PRELUDE`]) over four leaf host primitives
-//! (`resolve`, `format`, `read`, `addBuiltin`). The loader logic lives in JS on
-//! purpose: a host function may not re-enter itself (see
+//! by a small JavaScript prelude ([`PRELUDE`]) over leaf host primitives
+//! (`resolve`, `format`, `read`, `addBuiltin`, …). The loader logic lives in JS
+//! on purpose: a host function may not re-enter itself (see
 //! [`Interp::register_fn`]), and loading a module runs its body, which calls
 //! `require` again. The primitives never call back into JS, so nesting is
-//! unbounded.
+//! unbounded — but for `requireModule` (below).
 //!
 //! A module body is compiled with the realm's `Function` constructor as
 //! `function (exports, require, module, __filename, __dirname) { … }` and called
 //! with `this = module.exports`. The `Module` record is put in the cache
 //! *before* the body runs, so a cycle sees the partial `exports` of the module
 //! still loading, as in Node. A body that throws is evicted from the cache.
-//! `.json` files are `JSON.parse`d; `require` of an ES module throws
-//! `ERR_REQUIRE_ESM` (the pre-22 Node behaviour — see ROADMAP §4.2).
+//! `.json` files are `JSON.parse`d. `require` of an ES module evaluates its
+//! graph synchronously and returns its namespace, as Node 22.12+ does
+//! ([`Interp::require_module`]): the one primitive that runs JS, registered
+//! re-entrant ([`Interp::register_reentrant_fn`]) since that graph may
+//! `require` another ES module.
 //!
 //! ## ESM
 //!
@@ -53,7 +56,11 @@ var apply = g.Reflect.apply, jsonParse = g.JSON.parse;
 var defProp = g.Object.defineProperty, create = g.Object.create, keys = g.Object.keys;
 var TypeErr = g.TypeError, Err = g.Error;
 var hResolve = h.resolve, hFormat = h.format, hRead = h.read, hAdd = h.addBuiltin, hCwd = h.cwd, hCompile = h.compile;
+var hRequireModule = h.requireModule;
 var cache = create(null);
+// The CommonJS modules being loaded, innermost last (an ES module that
+// `require()` loads may not import one: a cycle).
+var loadingCjs = [];
 var builtins = create(null);
 // `URL.createObjectURL`'s registry.
 var blobURLs = new g.Map();
@@ -143,18 +150,17 @@ function loadKey(key, parent, isMain) {
     return cached.exports;
   }
   var fmt = hFormat(key);
-  if (fmt === "module") {
-    throw codeError("require() of ES Module " + key + " is not supported: load it with import() instead", "ERR_REQUIRE_ESM");
-  }
   if (fmt === "addon") throw codeError("Cannot load native addon " + key + ": native addons are not supported", "ERR_DLOPEN_FAILED");
   var m = new Module(key, parent);
   if (isMain) { mainModule = m; m.id = "."; if (g.process) g.process.mainModule = m; }
   cache[key] = m;
-  var ok = false;
+  var ok = false, cjs = fmt !== "module";
+  if (cjs) loadingCjs.push(key);
   try {
     evaluate(m, key, fmt);
     ok = true;
   } finally {
+    if (cjs) loadingCjs.pop();
     if (!ok) {
       delete cache[key];
       if (parent) { var i = parent.children.indexOf(m); if (i >= 0) parent.children.splice(i, 1); }
@@ -178,7 +184,15 @@ function extname(p) {
   return i <= 0 ? "" : base.slice(i);
 }
 function defaultJs(module, filename) {
+  if (hFormat(filename) === "module") return loadESMFromCJS(module, filename);
   module._compile(hRead(filename), filename);
+}
+// An ES module, as Node 22 `require()`s one: its graph evaluated now, and
+// `module.exports` its namespace (src/nbexec/module/require.rs).
+function loadESMFromCJS(module, filename) {
+  var parent = module[kParent];
+  var from = parent && parent.filename !== undefined ? String(parent.filename) : undefined;
+  module.exports = hRequireModule(filename, from, loadingCjs);
 }
 function defaultJson(module, filename) {
   try { module.exports = jsonParse(stripBOM(hRead(filename))); }
@@ -498,6 +512,7 @@ Module._extensions = create(null);
 Module._extensions[".js"] = defaultJs;
 Module._extensions[".json"] = defaultJson;
 Module._extensions[".node"] = defaultNode;
+Module._extensions[".mjs"] = loadESMFromCJS;
 Module._nodeModulePaths = nodeModulePaths;
 // `request` as `parent` resolves it (from `options.paths` instead, if given):
 // a file's path, or a builtin's name.
@@ -854,6 +869,25 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
         r.add_builtin(&name, names);
         Ok(NanBox::undefined())
     });
+    // `require()` of an ES module: its graph evaluated now, from inside this
+    // call — which the graph's own `require()`s re-enter.
+    let require_module = interp.register_reentrant_fn("requireModule", 3, |cx, _t, args| {
+        let key = str_arg(cx, args, 0)?;
+        let parent = match args.get(1) {
+            Some(v) if !v.is_undefined() => Some(cx.to_string(*v)?),
+            _ => None,
+        };
+        let list = args.get(2).copied().unwrap_or(NanBox::undefined());
+        let mut loading = Vec::new();
+        for i in 0..cx.array_len(list).unwrap_or(0) {
+            let v = cx.array_get(list, i);
+            loading.push(cx.to_string(v)?);
+        }
+        let interp = cx.interp_mut();
+        interp
+            .require_module(&key, parent.as_deref(), &loading)
+            .map_err(|e| interp.exec_error_value(e))
+    });
     let cwd = interp.register_fn("cwd", 0, |cx, _t, _a| {
         let d = std::env::current_dir()
             .map_or_else(|_| ".".to_string(), |p| p.to_string_lossy().into_owned());
@@ -906,6 +940,7 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
         ("format", format),
         ("read", read),
         ("addBuiltin", add),
+        ("requireModule", require_module),
         ("cwd", cwd),
     ] {
         interp.realm_mut().set_property(h, name, f);

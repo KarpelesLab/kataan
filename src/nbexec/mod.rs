@@ -841,11 +841,17 @@ pub type HostCallback =
     alloc::boxed::Box<dyn FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox>>;
 
 /// A host function's closure: over bare values ([`Interp::register_fn`]) or
-/// over [`Local`]s in a [`HostScope`] ([`Interp::register_scoped_fn`]).
+/// over [`Local`]s in a [`HostScope`] ([`Interp::register_scoped_fn`]), or a
+/// shared one that may be re-entered ([`Interp::register_reentrant_fn`]).
 enum HostCall {
     Raw(HostCallback),
     Scoped(host_scope::ScopedCallback),
+    Shared(alloc::rc::Rc<ReentrantCallback>),
 }
+
+/// The closure of a host function that may be re-entered
+/// ([`Interp::register_reentrant_fn`]): an `Fn`, so a nested call shares it.
+type ReentrantCallback = dyn Fn(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox>;
 
 /// The context handle a registered host function ([`Interp::register_fn`]) uses
 /// to talk back to the engine: construct values, read/write properties, throw
@@ -6292,7 +6298,8 @@ impl Interp {
     /// itself**: if it (directly or transitively) calls back into the *same*
     /// registered function while a call is in flight, that inner call throws a
     /// `TypeError` rather than aliasing the `FnMut` — distinct host functions may
-    /// freely call one another.
+    /// freely call one another ([`register_reentrant_fn`](Self::register_reentrant_fn)
+    /// registers one that may re-enter itself).
     ///
     /// Note (§6 "two engines, one truth"): the bytecode VM (`nbvm`) has no host
     /// registry of its own; a program that calls a host function faults to this
@@ -6302,6 +6309,17 @@ impl Interp {
         F: FnMut(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox> + 'static,
     {
         self.register_host_fn(name, length, false, f)
+    }
+
+    /// [`register_fn`](Self::register_fn) for a closure that may be
+    /// re-entered: a call that (directly or transitively) calls the same
+    /// function runs it again, nested, instead of throwing. The closure is an
+    /// `Fn`, shared by the calls in flight, so it keeps no `&mut` state.
+    pub fn register_reentrant_fn<F>(&mut self, name: &str, length: u32, f: F) -> NanBox
+    where
+        F: Fn(&mut Ctx<'_>, NanBox, &[NanBox]) -> Result<NanBox, NanBox> + 'static,
+    {
+        self.register_host_call(name, length, false, HostCall::Shared(alloc::rc::Rc::new(f)))
     }
 
     /// Registers a host **constructor** — like [`register_fn`](Self::register_fn),
@@ -6563,6 +6581,15 @@ impl Interp {
             // re-entrant call onto a host function already on the stack.
             return Err(self.type_error("host function is not re-entrant"));
         };
+        // A shared closure stays in its slot for the calls it re-enters.
+        if let HostCall::Shared(f) = &hf.call {
+            self.host_fns[id as usize] = Some(HostFn {
+                name: hf.name.clone(),
+                length: hf.length,
+                call: HostCall::Shared(f.clone()),
+                is_constructor: hf.is_constructor,
+            });
+        }
         // Trap a panic from host code at the boundary so it becomes a catchable JS
         // `Error` instead of unwinding across engine frames (and leaving the
         // registry slot empty). `AssertUnwindSafe`: the `&mut` state is ours and we
@@ -6585,7 +6612,7 @@ impl Interp {
         let activation = self.realm.host_roots.activation(self.call_serial);
         let active = match hf.call {
             HostCall::Scoped(_) => activation,
-            HostCall::Raw(_) => 0,
+            HostCall::Raw(_) | HostCall::Shared(_) => 0,
         };
         let outer_serial = self.call_serial;
         let outer_run_gc = self.run_gc;
@@ -6601,6 +6628,7 @@ impl Interp {
             #[cfg_attr(feature = "std", allow(unused_mut))]
             let mut run = || match &mut hf.call {
                 HostCall::Raw(f) => f(&mut Ctx { interp }, this, args),
+                HostCall::Shared(f) => f(&mut Ctx { interp }, this, args),
                 HostCall::Scoped(f) => interp.run_scoped_host_fn(f, active, this, args),
             };
             #[cfg(feature = "std")]

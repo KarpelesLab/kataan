@@ -34,6 +34,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 mod cache;
+mod require;
 
 /// A host hook that resolves a module specifier (relative to its referrer) to a
 /// canonical key and loads the corresponding source text. The runner and CLI
@@ -407,6 +408,9 @@ struct ModuleRecord {
     /// imports and re-exports as they appear in the source), which the separate
     /// `imports`/`reexports` lists would not preserve.
     requested: Vec<(String, bool)>,
+    /// The specifier of each of `requested`, as written (for `require()`'s
+    /// cycle errors).
+    request_specs: Vec<String>,
     /// Local export names → the module-local binding name they read.
     /// (`export { a as b }` ⇒ `b -> a`; `export const c` ⇒ `c -> c`;
     /// `export default …` ⇒ `default -> *default*`.)
@@ -843,6 +847,7 @@ impl Interp {
             imports: Vec::new(),
             reexports: Vec::new(),
             requested: Vec::new(),
+            request_specs: Vec::new(),
             local_exports,
             scope: Scope::root(),
             import_aliases: Rc::new(BTreeMap::new()),
@@ -931,6 +936,7 @@ impl Interp {
         let mut imports: Vec<ImportEntry> = Vec::new();
         let mut reexports: Vec<ReExport> = Vec::new();
         let mut requested: Vec<(String, bool)> = Vec::new();
+        let mut request_specs: Vec<String> = Vec::new();
         let mut local_exports: BTreeMap<String, String> = BTreeMap::new();
 
         let resolve = |spec: &str, type_attr: Option<&str>, this: &mut Self| {
@@ -949,6 +955,7 @@ impl Interp {
                 } => {
                     let dep = resolve(&spec, type_attr.as_deref(), self)?;
                     requested.push((dep.clone(), deferred));
+                    request_specs.push(spec);
                     imports.push(ImportEntry {
                         key: dep,
                         specifiers: binds,
@@ -963,6 +970,7 @@ impl Interp {
                 } => {
                     let dep = resolve(&spec, type_attr.as_deref(), self)?;
                     requested.push((dep.clone(), false));
+                    request_specs.push(spec);
                     // An *empty* named re-export (`export {} from "mod"`) still
                     // contributes "mod" to [[RequestedModules]] — the module is
                     // loaded, parsed, and evaluated (so an early error in it
@@ -992,6 +1000,7 @@ impl Interp {
                 } => {
                     let dep = resolve(&spec, type_attr.as_deref(), self)?;
                     requested.push((dep.clone(), false));
+                    request_specs.push(spec);
                     match exported {
                         Some(name) => reexports.push(ReExport::StarAs {
                             key: dep,
@@ -1016,6 +1025,7 @@ impl Interp {
             imports,
             reexports,
             requested,
+            request_specs,
             local_exports,
             scope: Scope::root(),
             import_aliases: Rc::new(BTreeMap::new()),
