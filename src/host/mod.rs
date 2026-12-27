@@ -42,6 +42,8 @@ pub mod nodelib;
 pub mod osconst;
 pub(crate) mod pending;
 #[cfg(feature = "module")]
+pub mod permission;
+#[cfg(feature = "module")]
 mod repl;
 pub mod resolve;
 #[cfg(feature = "module")]

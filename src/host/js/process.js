@@ -520,11 +520,15 @@ if (typeof proc.memoryUsage !== "function") {
 }
 if (!proc.execPath) proc.execPath = typeof h.execPath === "function" ? h.execPath() : (proc.argv && proc.argv[0] ? proc.argv[0] : "kataan");
 if (!proc.title) proc.title = "kataan";
-if (!proc.execArgv) proc.execArgv = [];
+// The permission model's flags (src/host/permission.rs), as given: the
+// only Node options `process.execArgv` lists.
+var perm = h.permission;
+if (!proc.execArgv) proc.execArgv = perm ? perm.argv.slice() : [];
 if (!proc.release) proc.release = { name: "node" };
 if (typeof proc.umask !== "function") proc.umask = function umask() { return 18; };
 if (typeof proc.chdir !== "function") {
-  proc.chdir = function chdir() {
+  proc.chdir = function chdir(directory) {
+    if (perm && perm.check && typeof directory === "string") perm.check("fs.read", directory);
     var e = new Error("process.chdir() is not supported");
     e.code = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
     throw e;
@@ -630,7 +634,8 @@ Object.defineProperty(proc, "allowedNodeEnvironmentFlags", {
 // `/proc` figures where the platform has them (Linux); zeros elsewhere.
 function readProcFile(name) {
   if (proc.platform !== "linux" && proc.platform !== "android") return null;
-  try { return String(lib.fs.readFileSync("/proc/self/" + name, "latin1")); } catch (e) { return null; }
+  // (Read past the permission model, as Node's own figures are.)
+  return h.hostRead("/proc/self/" + name);
 }
 var CLOCK_TICK_US = 10000; // USER_HZ = 100
 function procStat() {
@@ -741,14 +746,18 @@ proc.openStdin = function () {
   proc.stdin.resume();
   return proc.stdin;
 };
-// Native addons are not supported.
+// Native addons are not supported (and `--permission` refuses them
+// without `--allow-addons`).
 proc.dlopen = function dlopen() {
+  if (perm && perm.check) perm.check("addon");
   var e = new Error("Native addons are not supported by Kataan");
   e.code = "ERR_DLOPEN_FAILED";
   throw e;
 };
-// (Node's internal bindings are not exposed.)
+// (Node's internal bindings are not exposed; `--permission` refuses them
+// outright.)
 proc.binding = function binding(name) {
+  if (perm && perm.check) perm.check("binding");
   var e = new Error("No such module: " + name);
   e.code = "ERR_INVALID_MODULE";
   throw e;
@@ -853,6 +862,27 @@ Object.defineProperty(proc, "finalization", {
     Object.defineProperty(proc, "finalization", { value: v, writable: true, configurable: true, enumerable: true });
   }
 });
+
+// `process.permission` (with `--permission`): `has(scope[, reference])`
+// answers what the model grants, and the flags that weaken it warn at
+// start-up, as Node's do.
+if (perm && perm.has) {
+  var permHas = perm.has;
+  Object.defineProperty(proc, "permission", {
+    value: {
+      has: function has(scope, reference) {
+        if (typeof scope !== "string") throw invalidArgType("scope", "of type string", scope);
+        if (reference !== undefined && reference !== null) {
+          if (g.Buffer && g.Buffer.isBuffer(reference)) reference = reference.toString();
+          else if (typeof reference !== "string") throw invalidArgType("reference", "of type string", reference);
+        }
+        return permHas(scope, reference);
+      }
+    },
+    writable: false, enumerable: true, configurable: false
+  });
+  perm.warnings.forEach(function (w) { proc.emitWarning(w[1], w[0]); });
+}
 
 // Names and lengths as Node's.
 if (typeof proc.nextTick === "function") Object.defineProperty(proc.nextTick, "name", { value: "nextTick" });

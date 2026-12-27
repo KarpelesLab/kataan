@@ -2301,7 +2301,7 @@ fn p_watch_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 pub fn primitives(interp: &mut Interp) -> NanBox {
     type Prim = fn(&mut Ctx<'_>, &[NanBox]) -> Result<NanBox, NanBox>;
     let h = interp.realm_mut().new_object();
-    let plain: [(&str, u32, Prim); 17] = [
+    let plain: [(&str, u32, Prim); 18] = [
         ("stdout", 1, p_stdout),
         ("stderr", 1, p_stderr),
         ("stdin", 0, p_stdin),
@@ -2382,6 +2382,16 @@ pub fn primitives(interp: &mut Interp) -> NanBox {
             flush_output(cx);
             Ok(NanBox::undefined())
         }),
+        // A file the runtime reads for itself (`/proc/self/stat`, ...), as
+        // text, or `null`: outside the permission model, as Node's own
+        // reads are. (Not reachable from a program.)
+        ("hostRead", 1, |cx, args| {
+            let p = str_arg(cx, args, 0)?;
+            Ok(match fs::read(&p) {
+                Ok(b) => cx.string(&String::from_utf8_lossy(&b)),
+                Err(_) => NanBox::null(),
+            })
+        }),
     ];
     for (name, len, f) in plain {
         let v = interp.register_fn(name, len, move |cx, _t, args| f(cx, args));
@@ -2389,6 +2399,7 @@ pub fn primitives(interp: &mut Interp) -> NanBox {
     }
     install_jobs(interp, h);
     super::child::install(interp, h);
+    super::permission::install(interp, h);
     let consts = interp.realm_mut().new_object();
     for (k, v) in open_flags() {
         interp

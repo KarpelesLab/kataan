@@ -11,6 +11,7 @@
 //! kataan run   [-e] SOURCE|FILE   # evaluate (alias: eval)
 //! kataan -e SOURCE / -p SOURCE    # as `node -e` / `node -p` (--input-type=module)
 //! kataan run   --cache-dir DIR FILE  # through a bytecode cache
+//! kataan --permission --allow-fs-read=DIR FILE  # Node's permission model
 //! kataan compile FILE -o OUT.ktbc   # a hosted script artifact (--bare)
 //! kataan repl                     # interactive REPL
 //! kataan strip FILE.ts            # print TypeScript with its types erased
@@ -105,9 +106,15 @@ fn main() -> ExitCode {
 fn run_main() -> ExitCode {
     kataan::stack::set_thread_stack_size(512 * 1024 * 1024);
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // (Node options may come from the environment too.)
+    let node_options = std::env::var("NODE_OPTIONS").ok();
+    // Node's permission model (`--permission`, `--allow-fs-read=…`).
+    if let Err(code) = take_permission_flags(&mut args, node_options.as_deref()) {
+        return code;
+    }
     // `--cache-dir DIR` (before the command, or right after `run`/`eval`).
     ktbc::take_cache_flag(&mut args);
-    take_source_maps_flag(&mut args);
+    take_source_maps_flag(&mut args, node_options.as_deref());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     // `-e` / `-p` source (`kataan -e CODE`, `kataan run -p CODE`, ...).
@@ -151,6 +158,7 @@ fn run_main() -> ExitCode {
         // Compile JS to a `.ktbc` bytecode artifact (Phase D′; `ktbc.rs`).
         ["compile", rest @ ..] => ktbc::compile_cmd(rest),
         // `nbrun` is a legacy alias of `run` (there is one engine).
+        ["nbrun", path] if refused_entry(path).is_some() => ExitCode::FAILURE,
         ["nbrun", path] => match std::fs::read_to_string(path) {
             Ok(source) => match entry_kind(path, &source) {
                 Entry::Script => run_script(&source, path),
@@ -163,6 +171,7 @@ fn run_main() -> ExitCode {
         },
         // `hostrun` is a legacy alias of `run` (every entry runs with the
         // host runtime and its event loop).
+        ["hostrun", path] if refused_entry(path).is_some() => ExitCode::FAILURE,
         ["hostrun", path] => match std::fs::read_to_string(path) {
             Ok(source) => match entry_kind(path, &source) {
                 Entry::Script => run_script(&source, path),
@@ -397,6 +406,9 @@ fn is_script_path(arg: &str) -> bool {
 /// `kataan run FILE [ARGS…]`: JS source or a compiled `.ktbc` artifact
 /// (detected by its `KTBC` magic). `rest` becomes `process.argv[2..]`.
 fn run_file(path: &str, rest: &[&str]) -> ExitCode {
+    if let Some(code) = refused_entry(path) {
+        return code;
+    }
     match std::fs::read(path) {
         Ok(bytes) if bytes.starts_with(b"KTBC") => ktbc::run_bare(bytes, path),
         // A hosted script artifact (`kataan compile`'s default output).
@@ -575,6 +587,17 @@ fn run_script_prepared(
         interp.set_script_origin(&key, kataan::nbvm::srcpos::OriginKind::NodeScript);
         interp.set_script_import_base(Some(key));
     }
+    // The permission model's start-up warnings come from `process`'s Node
+    // half: with `--permission`, it goes in now.
+    if kataan::host::permission::enabled() {
+        use kataan::host::lazy::{Group, load_group};
+        let loaded = interp.with_ctx(|cx| load_group(cx, &deferred, Group::Process));
+        if let Err(e) = loaded {
+            let report = uncaught_report(&mut interp, kataan::nbexec::ExecError::Throw(e));
+            stdio::write_stderr(report.as_bytes());
+            return ExitCode::FAILURE;
+        }
+    }
     let script = match prepare(&mut interp) {
         Ok(s) => s,
         Err(code) => return code,
@@ -672,13 +695,72 @@ fn current_exe() -> String {
         .unwrap_or_else(|_| String::from("kataan"))
 }
 
+/// Takes Node's permission flags (`--permission`, `--allow-fs-read=…`, …:
+/// `kataan::host::permission`) out of `args` — where Node options go:
+/// before the command and the script, after `run` / `eval`, among
+/// `--cache-dir DIR` and `--enable-source-maps` — and from `node_options`
+/// (`NODE_OPTIONS`), then sets the model up before anything runs. A usage
+/// error is reported: its exit code.
+fn take_permission_flags(
+    args: &mut Vec<String>,
+    node_options: Option<&str>,
+) -> Result<(), ExitCode> {
+    use kataan::host::permission::{FlagError, Flags};
+    let mut flags = Flags::default();
+    let mut i = 0;
+    let taken = loop {
+        let Some(a) = args.get(i) else { break Ok(()) };
+        match flags.take(args, i) {
+            Ok(0) => {}
+            Ok(n) => {
+                args.drain(i..i + n);
+                continue;
+            }
+            Err(e) => break Err(e),
+        }
+        i += match a.as_str() {
+            "run" | "eval" if i == 0 => 1,
+            "--enable-source-maps" => 1,
+            "--cache-dir" => 2,
+            a if a.starts_with("--cache-dir=") => 1,
+            _ => break Ok(()),
+        };
+    };
+    let applied = taken
+        .and_then(|()| node_options.map_or(Ok(()), |o| flags.take_env(o)))
+        .and_then(|()| flags.apply());
+    applied.map_err(|e| {
+        let (mut text, code) = e.report();
+        if e == FlagError::MissingPermission {
+            text.push_str(&format!("\nKataan v{}\n", kataan::VERSION));
+        }
+        kataan::host::stdio::write_stderr(text.as_bytes());
+        ExitCode::from(code)
+    })
+}
+
+/// With `--permission`, the exit code of an entry file `path` the model
+/// does not let the program read, once its refusal is reported (Node's
+/// uncaught `ERR_ACCESS_DENIED`).
+fn refused_entry(path: &str) -> Option<ExitCode> {
+    if !kataan::host::permission::enabled() {
+        return None;
+    }
+    let report = kataan::host::permission::entry_refusal(&script_key(path))?;
+    let text = format!("{report}\nKataan v{}\n", kataan::VERSION);
+    kataan::host::stdio::write_stderr(text.as_bytes());
+    kataan::host::stdio::flush();
+    Some(ExitCode::FAILURE)
+}
+
 /// `--enable-source-maps` (Node's flag), given before the command or right
 /// after `run`/`eval`, or in `NODE_OPTIONS`: stack traces show the original
 /// positions of code that names a source map (see [`with_source_maps`]).
 static SOURCE_MAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Takes `--enable-source-maps` out of `args` (see [`SOURCE_MAPS`]).
-fn take_source_maps_flag(args: &mut Vec<String>) {
+/// Takes `--enable-source-maps` out of `args`, or finds it in
+/// `node_options` (`NODE_OPTIONS`; see [`SOURCE_MAPS`]).
+fn take_source_maps_flag(args: &mut Vec<String>, node_options: Option<&str>) {
     const FLAG: &str = "--enable-source-maps";
     let at = match args.first().map(String::as_str) {
         Some("run" | "eval") => 1,
@@ -691,7 +773,7 @@ fn take_source_maps_flag(args: &mut Vec<String>) {
         args.remove(0);
         true
     } else {
-        std::env::var("NODE_OPTIONS").is_ok_and(|o| o.split_whitespace().any(|f| f == FLAG))
+        node_options.is_some_and(|o| o.split_whitespace().any(|f| f == FLAG))
     };
     if given {
         SOURCE_MAPS.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1035,6 +1117,8 @@ fn print_usage() {
          kataan test [PATHS..]     run test files (node:test); see `kataan test --help`\n    \
          kataan compile <FILE> -o <OUT.ktbc> [--bare] [--no-source]  compile a script to a bytecode artifact\n    \
          kataan run --cache-dir <DIR> <FILE>  run a script through a bytecode cache (or KATAAN_CACHE_DIR)\n    \
+         kataan --permission [--allow-fs-read=<PATH|*>] [--allow-fs-write=<PATH|*>] [--allow-child-process]\n    \
+                [--allow-worker] [--allow-wasi] [--allow-addons] <FILE>  run under Node's permission model\n    \
          kataan --version          print the version\n    \
          kataan --help             show this help",
         kataan::VERSION
