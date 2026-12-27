@@ -1152,8 +1152,8 @@ fn polymorphic_inherited_method_memos() {
 }
 
 /// The legacy `f.caller` across compiled activations that keep no record:
-/// strict callees (entered headerless, counted only lazily, before they
-/// run Rust code or push a header: `call_seq::HIDDEN_BYTE`), functions
+/// strict callees (entered headerless, counted in the realm's hidden count
+/// by their call sequence), functions
 /// inlined into themselves whose calls leave the inlined activation pending
 /// (`call_seq::hl_from_inlined_enabled`), and sloppy recursion reading
 /// `caller` at the bottom. A sloppy function called from a strict one sees
@@ -1187,7 +1187,6 @@ fn legacy_caller_across_headerless_activations() {
                 null,null1,sloppyRec,null,144,55,mixed,sloppyRec,selfProbe:selfProbe,null x225\n";
     same_everywhere_gc(source, want);
     for envs in [
-        &[("KATAAN_JIT", "eager"), ("KATAAN_JIT_LAZYHID", "0")][..],
         &[("KATAAN_JIT", "eager"), ("KATAAN_JIT_HLINL", "0")][..],
         &[("KATAAN_JIT", "eager"), ("KATAAN_JIT_SELFINL", "0")][..],
     ] {

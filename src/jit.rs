@@ -6774,13 +6774,6 @@ pub struct X64Assembler {
     /// makes no headerless calls.
     #[cfg(all(feature = "alloc", jit_native))]
     pub(crate) call_saved_top: Option<i32>,
-    /// In a body a headerless call may enter (one with a direct entry):
-    /// `ctx`'s realm-pointer offset and the realm's `vm_mark` offset, for
-    /// the lazy count of a headerless activation (`call_seq::HIDDEN`):
-    /// counted before Rust code runs in it ([`call_rax`](Self::call_rax)) or
-    /// it pushes a native-call header, uncounted by its epilogue.
-    #[cfg(all(feature = "alloc", jit_native))]
-    pub(crate) hidden_lazy: Option<(i32, i32)>,
     /// Whether the call op being emitted makes only calls with a header
     /// (its callee feedback names only callees that need one: see
     /// `tierup::CALL_HDR`).
@@ -9040,8 +9033,6 @@ impl X64Assembler {
             _ => None,
         };
         #[cfg(all(feature = "alloc", jit_native))]
-        self.hidden_hook();
-        #[cfg(all(feature = "alloc", jit_native))]
         self.inline_frame_hook();
         #[cfg(all(feature = "alloc", jit_native))]
         self.spill_before_call();
@@ -9358,8 +9349,6 @@ impl X64Assembler {
     /// `lea rsp, [rbp-16]; pop rbx; pop r15; pop rbp; ret` — the frame-ABI
     /// epilogue (the result is already in `rax`).
     pub fn frame_epilogue(&mut self) {
-        #[cfg(all(feature = "alloc", jit_native))]
-        self.hidden_unhook();
         #[cfg(all(feature = "alloc", jit_native))]
         self.pin_leave();
         self.code.extend_from_slice(&[0x48, 0x8d, 0x65, 0xf0]); // lea rsp, [rbp-16]
@@ -13206,10 +13195,6 @@ impl JitFunction {
             (call_seq::headerless_enabled() && new_target.is_none() && made_args.is_empty())
                 .then(|| a.new_label());
         let native_direct_pinned = native_direct.and_then(|_| a.pinned().then(|| a.new_label()));
-        // (A headerless activation counts itself lazily: `call_seq::HIDDEN_BYTE`.)
-        a.hidden_lazy = native_direct
-            .filter(|_| call_seq::lazy_hidden_enabled())
-            .map(|_| (helpers.call_layout.realm, helpers.call_layout.hl));
         let native_room = if has_inline && !has_handlers {
             inl_slots.levels() * (call_seq::FRAME_HEADER + inl_slots.max_argc) * 8
         } else {

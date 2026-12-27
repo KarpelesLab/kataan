@@ -1913,21 +1913,12 @@ pub(crate) fn emit_native_entry(
     let n_params = n_params.min(n_regs);
     let copy = a.new_label();
     let args_done = a.new_label();
-    // (Each entry stores its [`ACT_OK`]: a direct one marks a headerless
-    // activation, see [`HIDDEN_BYTE`].)
-    let hidden = a.hidden_lazy.is_some();
-    let act_ok = |a: &mut X64Assembler, direct: bool| {
-        let v = if direct && hidden {
-            i32::from(HIDDEN_UNCOUNTED) << 16
-        } else {
-            0
-        };
-        a.g_store_imm32(RBP, ACT_OK, v);
-    };
+    // (Each entry stores its [`ACT_OK`].)
+    let act_ok = |a: &mut X64Assembler| a.g_store_imm32(RBP, ACT_OK, 0);
     a.bind(native);
     native_prologue(a)?;
     a.bind(pinned);
-    act_ok(a, false);
+    act_ok(a);
     a.mov_rbx_rsi(); // pin the window
     a.pin_enter(); // the caller's `r12`/`r13` (see `pin`)
     if n_params > 0 {
@@ -1964,14 +1955,14 @@ pub(crate) fn emit_native_entry(
     // The exact-count entries.
     a.bind(exact);
     native_prologue(a)?;
-    act_ok(a, false);
+    act_ok(a);
     a.mov_rbx_rsi();
     a.pin_enter();
     if let Some(exact_pinned) = exact_pinned {
         a.jmp(copy);
         a.bind(exact_pinned);
         native_prologue(a)?;
-        act_ok(a, false);
+        act_ok(a);
         a.mov_rbx_rsi();
     }
     a.bind(copy);
@@ -1987,14 +1978,14 @@ pub(crate) fn emit_native_entry(
         a.jmp(args_done);
         a.bind(direct);
         native_prologue(a)?;
-        act_ok(a, true);
+        act_ok(a);
         a.mov_rbx_rsi();
         a.pin_enter();
         if let Some(direct_pinned) = direct_pinned {
             a.jmp(args_done);
             a.bind(direct_pinned);
             native_prologue(a)?;
-            act_ok(a, true);
+            act_ok(a);
             a.mov_rbx_rsi();
         }
     }
@@ -2267,8 +2258,6 @@ pub(crate) fn emit_handler_entry(a: &mut X64Assembler, helper: u64, inner: Label
     // caller's segment and the result.
     const ARGS: [u8; 6] = [r::RDI, r::RSI, r::RDX, r::RCX, r::R8, r::R9];
     let slot = |i: i32| -24 - 8 * i;
-    // (Its own frame, which no activation runs in: no `HIDDEN_BYTE`.)
-    let hidden = a.hidden_lazy.take();
     a.frame_prologue(64);
     for (i, &reg) in ARGS.iter().enumerate() {
         a.g_store(RBP, slot(i as i32), reg);
@@ -2290,7 +2279,6 @@ pub(crate) fn emit_handler_entry(a: &mut X64Assembler, helper: u64, inner: Label
     a.g_call_rax();
     a.g_load(r::RAX, RBP, slot(7));
     a.frame_epilogue();
-    a.hidden_lazy = hidden;
 }
 
 /// `rbp`'s register number.
@@ -2369,46 +2357,6 @@ pub(crate) struct SpreadArgs {
 /// out, from an activation that passed the test); the interpreter's entry
 /// tests (see [`emit_act_ok`]).
 pub(crate) const ACT_OK: i32 = -32;
-
-/// The byte of [`ACT_OK`]'s slot (its third) that says whether the running
-/// activation is a **headerless** one ([`emit_headerless`]) and whether it
-/// counts in the realm's hidden-activation count yet (the high half of
-/// `vm_mark`): `0` for any other activation, [`HIDDEN_UNCOUNTED`] as its
-/// direct entry stores it, [`HIDDEN_COUNTED`] once counted.
-///
-/// The count only matters to a record of a visible activation made while
-/// the headerless one runs — a native-call header, or the realm's record of
-/// an activation Rust code enters — which compares it with its
-/// predecessor's to tell whether something unrecorded lies between them
-/// (a legacy `f.caller` then answers `null`). Such a record is only ever
-/// made by Rust code running inside the activation (or above it) or by a
-/// call sequence of its body pushing a header; a headerless activation
-/// above it counts itself in turn. So the body counts itself lazily, right
-/// before its first `call` of Rust code ([`X64Assembler::hidden_hook`],
-/// emitted by every `call_rax`) or header push, and its epilogue takes the
-/// count back if it made it ([`X64Assembler::hidden_unhook`]): a call of a
-/// callee that runs no Rust code — a recursive `fib` — costs no
-/// read-modify-write of the count at all.
-pub(crate) const HIDDEN_BYTE: i32 = ACT_OK + 2;
-/// [`HIDDEN_BYTE`] in a headerless activation not counted yet.
-pub(crate) const HIDDEN_UNCOUNTED: u8 = 1;
-/// [`HIDDEN_BYTE`] in a headerless activation that counts.
-pub(crate) const HIDDEN_COUNTED: u8 = 2;
-
-/// Whether headerless activations are counted lazily ([`HIDDEN_BYTE`];
-/// `KATAAN_JIT_LAZYHID=0` counts each at its call instead, read once per
-/// process).
-pub(crate) fn lazy_hidden_enabled() -> bool {
-    #[cfg(feature = "std")]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("KATAAN_JIT_LAZYHID").map_or(true, |v| v != "0"))
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        true
-    }
-}
 
 /// `jit_falloff_bits - undefined`, which byte 1 of [`ACT_OK`] holds for an
 /// interpreter-entered activation.
@@ -3453,7 +3401,6 @@ pub(crate) fn emit_call(a: &mut X64Assembler, e: &CallEmit<'_>) -> Option<()> {
         emit_enter(a, e, (callee_base, callee_disp), &c.acts)?;
         a.jmp(entered);
         a.bind(hook);
-        a.hidden_hook();
         a.g_mem(false, &[0xff], 2, RBP, c.pend); // call [rbp+pend]
         a.bind(plain);
     } else {
@@ -3581,9 +3528,6 @@ fn emit_enter(
         cold = Some(a.cold_begin());
         a.bind(header);
     }
-    // (A headerless activation counts itself before its headers record
-    // the count: `HIDDEN_BYTE`.)
-    a.hidden_hook();
     // 3. Room for the headers, the arguments and the callee's window:
     //    rcx = the first header, rsi = window, rax = new top. (From a
     //    headerless try, `rcx` is the top already.)
@@ -3806,11 +3750,7 @@ fn emit_headerless(
     } else {
         a.g_add_mem_imm8(r::R9, l.total_depth, levels + 1);
     }
-    // (Counted by the callee itself when it must be: `HIDDEN_BYTE`.)
-    let eager = !lazy_hidden_enabled();
-    if eager {
-        a.g_mem(false, &[0xff], 0, r::R9, l.hl + 4); // inc dword: one more hidden
-    }
+    a.g_mem(false, &[0xff], 0, r::R9, l.hl + 4); // inc dword: one more hidden
     // direct(ctx, window, _, _, caps, this), `ctx` in `r15`, the stack in
     // `r10` (for the entry's inlined calls' room).
     a.g_mov(r::RSI, r::RCX);
@@ -3834,9 +3774,7 @@ fn emit_headerless(
     } else {
         a.g_add_mem_imm8(r::R9, l.total_depth, -(levels + 1));
     }
-    if eager {
-        a.g_mem(false, &[0xff], 1, r::R9, l.hl + 4); // dec dword
-    }
+    a.g_mem(false, &[0xff], 1, r::R9, l.hl + 4); // dec dword
     Some(())
 }
 
@@ -5897,50 +5835,6 @@ impl X64Assembler {
     pub(crate) fn set_inline_pend(&mut self, slot: Option<i32>, clear: alloc::vec::Vec<i32>) {
         self.inline_pend = slot;
         self.inline_clear = clear;
-    }
-
-    /// Before Rust code runs in a body a headerless call may enter (or a
-    /// call sequence pushes a native-call header): a headerless activation
-    /// not counted yet counts itself (see [`HIDDEN_BYTE`]), out of line.
-    /// Changes no register (the flags it does).
-    pub(crate) fn hidden_hook(&mut self) {
-        let Some((realm, hl)) = self.hidden_lazy else {
-            return;
-        };
-        let count = self.new_label();
-        let back = self.new_label();
-        self.g_cmp_byte_imm(RBP, HIDDEN_BYTE, HIDDEN_UNCOUNTED);
-        self.g_jcc(cc::E, count);
-        self.bind(back);
-        let cold = self.cold_begin_after();
-        self.bind(count);
-        self.code.push(0x50); // push rax
-        self.g_load(r::RAX, r::R15, realm);
-        self.g_mem(false, &[0xff], 0, r::RAX, hl + 4); // inc dword: one more hidden
-        self.code.push(0x58); // pop rax
-        self.g_store_byte_imm(RBP, HIDDEN_BYTE, HIDDEN_COUNTED);
-        self.jmp(back);
-        self.cold_end(cold);
-    }
-
-    /// At the body's epilogue (`rax` its result, kept): a headerless
-    /// activation that counted itself ([`hidden_hook`](Self::hidden_hook))
-    /// takes the count back. Changes no register but `r11` (and the flags).
-    pub(crate) fn hidden_unhook(&mut self) {
-        let Some((realm, hl)) = self.hidden_lazy else {
-            return;
-        };
-        let uncount = self.new_label();
-        let back = self.new_label();
-        self.g_cmp_byte_imm(RBP, HIDDEN_BYTE, HIDDEN_COUNTED);
-        self.g_jcc(cc::E, uncount);
-        self.bind(back);
-        let cold = self.cold_begin_after();
-        self.bind(uncount);
-        self.g_load(r::R11, r::R15, realm);
-        self.g_mem(false, &[0xff], 1, r::R11, hl + 4); // dec dword
-        self.jmp(back);
-        self.cold_end(cold);
     }
 
     /// Before a `call` in a body that inlines calls: `if [rbp + pend] !=
