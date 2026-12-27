@@ -57,9 +57,8 @@ fn carried_fields_through_moved_receivers() {
     );
 }
 
-/// Named property reads a loop's integer version holds as int32s
-/// (`int32::plan`'s `GetProp`, checked after the read): values that are no
-/// int32 (a fraction, `-0`, NaN, `2^31 - 1` past a `* 3`, a string, an
+/// Named property reads in loops with an integer version: values that are
+/// no int32 (a fraction, `-0`, NaN, `2^31 - 1` past a `* 3`, a string, an
 /// object with `valueOf`), a field turned into a getter partway, a read the
 /// fast version copies from an earlier read of the same key, an index read
 /// from a field, and a second layout.
