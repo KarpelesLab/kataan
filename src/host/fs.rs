@@ -11,12 +11,18 @@
 //! (negative, as libuv reports it), `code`, `syscall`, `path` and, for
 //! two-path calls, `dest`.
 //!
-//! **No sandbox**: like Node without `--permission`, these primitives reach
-//! the whole filesystem and may spawn processes. The CLI has no permission
-//! model yet (ROADMAP §4.6); an embedder that wants a sandbox does not
-//! install [`super::nodelib`].
+//! **The permission model**: like Node without `--permission`, these
+//! primitives reach the whole filesystem and may spawn processes. With
+//! `kataan --permission`, each one asks [`super::permission`] first about the
+//! paths it touches (file descriptors are not checked, as in Node); a
+//! refusal is the operation's error — thrown by a Sync form, passed to the
+//! callback, rejecting the promise — except where Node 22 throws it from
+//! the callback form too (`mkdir`, `rmdir`, `readlink`, `chmod`, `utimes`,
+//! `symlink`). An embedder that wants a sandbox of its own does not install
+//! [`super::nodelib`].
 
 use super::node::{make_buffer, read_bytes};
+use super::permission::{self, Access};
 use crate::nanbox::NanBox;
 use crate::nbexec::{Ctx, Interp};
 use alloc::boxed::Box;
@@ -71,6 +77,8 @@ fn errno_info(raw: i32) -> Option<(&'static str, &'static str)> {
         39 if !MAC => ("ENOTEMPTY", "directory not empty"),
         66 if MAC => ("ENOTEMPTY", "directory not empty"),
         40 if !MAC => ("ELOOP", "too many symbolic links encountered"),
+        38 if !MAC => ("ENOSYS", "function not implemented"),
+        78 if MAC => ("ENOSYS", "function not implemented"),
         62 if MAC => ("ELOOP", "too many symbolic links encountered"),
         _ => return None,
     })
@@ -297,14 +305,23 @@ pub fn open_flags() -> impl Iterator<Item = (&'static str, u32)> {
     OPEN_FLAGS.into_iter().chain(oflags::EXTRA.iter().copied())
 }
 
-/// `OpenOptions` for a Node flag (`"r"`, `"wx+"`, …, or an `O_*` number).
-fn open_options(cx: &mut Ctx<'_>, flag: NanBox, mode: Option<u32>) -> Result<OpenOptions, NanBox> {
+/// `OpenOptions` for a Node flag (`"r"`, `"wx+"`, …, or an `O_*` number),
+/// and whether it opens for reading and for writing (what the permission
+/// model checks).
+fn open_options(
+    cx: &mut Ctx<'_>,
+    flag: NanBox,
+    mode: Option<u32>,
+) -> Result<(OpenOptions, bool, bool), NanBox> {
     let mut o = OpenOptions::new();
+    let (reads, writes);
     if cx.type_of(flag) == "number" {
         let f = cx.to_number(flag)? as u32;
         let acc = f & 3;
-        o.read(acc == 0 || acc == oflags::RDWR)
-            .write(acc != 0)
+        reads = acc == 0 || acc == oflags::RDWR;
+        writes = acc != 0;
+        o.read(reads)
+            .write(writes)
             .append(f & oflags::APPEND != 0)
             .truncate(f & oflags::TRUNC != 0);
         if f & oflags::CREAT != 0 {
@@ -331,7 +348,10 @@ fn open_options(cx: &mut Ctx<'_>, flag: NanBox, mode: Option<u32>) -> Result<Ope
         };
         let plus = s.contains('+');
         let excl = s.contains('x');
-        match s.chars().next() {
+        let first = s.chars().next();
+        reads = first == Some('r') || plus;
+        writes = first != Some('r') || plus;
+        match first {
             Some('r') => {
                 o.read(true).write(plus);
             }
@@ -367,7 +387,7 @@ fn open_options(cx: &mut Ctx<'_>, flag: NanBox, mode: Option<u32>) -> Result<Ope
     }
     #[cfg(not(unix))]
     let _ = mode;
-    Ok(o)
+    Ok((o, reads, writes))
 }
 
 /// libuv's `UV_DIRENT_*` type of a directory entry.
@@ -525,6 +545,8 @@ enum FsError {
     RmIsDir(String),
     /// A `cp` refusal (`ERR_FS_CP_*` / `ERR_FS_EISDIR`).
     Cp(CpError),
+    /// The permission model's refusal (`ERR_ACCESS_DENIED`).
+    Denied(permission::Denied),
 }
 
 /// What a job produces.
@@ -575,6 +597,28 @@ type Prep = fn(&mut Ctx<'_>, &[NanBox]) -> Result<Job, NanBox>;
 
 fn job(f: impl FnOnce() -> Out + Send + 'static) -> Result<Job, NanBox> {
     Ok(Box::new(f))
+}
+
+/// A permission-model check: reading `p`.
+fn rd(p: &str) -> (Access, &str) {
+    (Access::Read, p)
+}
+
+/// A permission-model check: writing `p`.
+fn wr(p: &str) -> (Access, &str) {
+    (Access::Write, p)
+}
+
+/// Ends a primitive's preparation with a job failing with the permission
+/// model's refusal of the first of the checks ([`rd`] / [`wr`]), when it
+/// refuses one: the operation's own error (see the module docs). With the
+/// model off, one atomic load.
+macro_rules! refuse {
+    ($($check:expr),+ $(,)?) => {
+        if let Some(d) = permission::fs_refusal(&[$($check),+]) {
+            return job(move || Out::Err(FsError::Denied(d)));
+        }
+    };
 }
 
 /// Builds the JavaScript value (or error) of a job's result.
@@ -651,6 +695,7 @@ fn out_to_js(cx: &mut Ctx<'_>, out: Out) -> Result<NanBox, NanBox> {
             Ok(cx.new_array(vals))
         }
         Out::Err(FsError::Cp(e)) => Err(e.to_js(cx)),
+        Out::Err(FsError::Denied(d)) => Err(d.to_js(cx)),
         Out::Err(FsError::RmIsDir(p)) => {
             let msg =
                 alloc::format!("Path is a directory: rm returned EISDIR (is a directory) {p}");
@@ -698,6 +743,7 @@ fn bad_fd(syscall: &'static str) -> Out {
 
 fn p_read_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(rd(&p));
     let text = cx.to_boolean(arg(args, 1));
     job(move || {
         let res = File::open(&p).and_then(|mut f| {
@@ -722,7 +768,13 @@ fn p_write_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
     let data = data_arg(cx, arg(args, 1))?;
     let mode = num_arg(cx, args, 3).map(|m| m as u32);
-    let o = open_options(cx, arg(args, 2), mode)?;
+    let (o, reads, writes) = open_options(cx, arg(args, 2), mode)?;
+    if reads {
+        refuse!(rd(&p));
+    }
+    if writes {
+        refuse!(wr(&p));
+    }
     job(move || match o.open(&p) {
         Ok(mut f) => match f.write_all(&data) {
             Ok(()) => Out::Undef,
@@ -734,6 +786,7 @@ fn p_write_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_stat(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(rd(&p));
     let follow = cx.to_boolean(arg(args, 1));
     let quiet = cx.to_boolean(arg(args, 2));
     let bigint = cx.to_boolean(arg(args, 3));
@@ -754,6 +807,7 @@ fn p_stat(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_readdir(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(rd(&p));
     let types = cx.to_boolean(arg(args, 1));
     job(move || {
         let rd = match fs::read_dir(&p) {
@@ -788,6 +842,7 @@ fn p_readdir(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_mkdir(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    permission::check_fs(cx, &[wr(&p)])?;
     let recursive = cx.to_boolean(arg(args, 1));
     let mode = num_arg(cx, args, 2).map_or(0o777, |m| m as u32);
     job(move || {
@@ -830,6 +885,10 @@ fn p_mkdir(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 fn p_rmdir(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
     let recursive = cx.to_boolean(arg(args, 1));
+    if recursive {
+        refuse!(rd(&p));
+    }
+    permission::check_fs(cx, &[wr(&p)])?;
     job(move || {
         let r = if recursive {
             fs::remove_dir_all(&p)
@@ -842,6 +901,7 @@ fn p_rmdir(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_rm(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(rd(&p), wr(&p));
     let recursive = cx.to_boolean(arg(args, 1));
     let force = cx.to_boolean(arg(args, 2));
     job(move || {
@@ -864,6 +924,7 @@ fn p_rm(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_unlink(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(wr(&p));
     // `remove_file` on a directory reports EISDIR on Linux; Node's unlink
     // says EISDIR too (libuv maps the EISDIR of unlink(2)).
     job(move || done(fs::remove_file(&p).map(|()| Out::Undef), "unlink", &p))
@@ -872,6 +933,7 @@ fn p_unlink(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 fn p_rename(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let a = str_arg(cx, args, 0)?;
     let b = str_arg(cx, args, 1)?;
+    refuse!(rd(&a), wr(&a), wr(&b));
     job(move || match fs::rename(&a, &b) {
         Ok(()) => Out::Undef,
         Err(e) => sys(e, "rename", Some(&a), Some(&b)),
@@ -881,6 +943,7 @@ fn p_rename(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 fn p_copy_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let a = str_arg(cx, args, 0)?;
     let b = str_arg(cx, args, 1)?;
+    refuse!(rd(&a), wr(&b));
     let excl = num_arg(cx, args, 2).is_some_and(|f| (f as u32) & 1 != 0);
     job(move || {
         if excl && fs::symlink_metadata(&b).is_ok() {
@@ -895,6 +958,7 @@ fn p_copy_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_realpath(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(rd(&p));
     job(move || {
         let r = fs::canonicalize(&p)
             .map(|r| Out::Str(super::winpath::strip_verbatim(&r.to_string_lossy())));
@@ -904,6 +968,8 @@ fn p_realpath(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_access(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    // (Whatever the mode asks: Node checks reading.)
+    refuse!(rd(&p));
     let mode = num_arg(cx, args, 1).map_or(0, |m| m as u32);
     job(move || {
         let m = match fs::metadata(&p) {
@@ -932,11 +998,13 @@ fn p_access(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_exists(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(rd(&p));
     job(move || Out::Bool(fs::metadata(p).is_ok()))
 }
 
 fn p_readlink(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    permission::check_fs(cx, &[rd(&p)])?;
     job(move || {
         let r = fs::read_link(&p).map(|r| Out::Str(r.to_string_lossy().into_owned()));
         done(r, "readlink", &p)
@@ -946,6 +1014,10 @@ fn p_readlink(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 fn p_symlink(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let target = str_arg(cx, args, 0)?;
     let p = str_arg(cx, args, 1)?;
+    if let Some(d) = permission::symlink_target_refusal(&target) {
+        return job(move || Out::Err(FsError::Denied(d)));
+    }
+    permission::check_fs(cx, &[rd(&target), wr(&target), wr(&p)])?;
     job(move || {
         #[cfg(unix)]
         let r = std::os::unix::fs::symlink(&target, &p);
@@ -961,6 +1033,7 @@ fn p_symlink(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 fn p_link(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let a = str_arg(cx, args, 0)?;
     let b = str_arg(cx, args, 1)?;
+    refuse!(rd(&a), wr(&a), wr(&b));
     job(move || match fs::hard_link(&a, &b) {
         Ok(()) => Out::Undef,
         Err(e) => sys(e, "link", Some(&a), Some(&b)),
@@ -969,6 +1042,7 @@ fn p_link(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_chmod(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    permission::check_fs(cx, &[wr(&p)])?;
     let mode = num_arg(cx, args, 1).map_or(0o644, |m| m as u32);
     job(move || {
         #[cfg(unix)]
@@ -988,6 +1062,7 @@ fn p_chmod(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_truncate(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(rd(&p), wr(&p));
     let len = num_arg(cx, args, 1).map_or(0, |n| n.max(0.0) as u64);
     job(move || {
         let r = OpenOptions::new()
@@ -1000,20 +1075,28 @@ fn p_truncate(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 
 fn p_utimes(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    permission::check_fs(cx, &[wr(&p)])?;
     let at = |s: Option<f64>| {
         let s = s.unwrap_or(0.0).max(0.0);
         UNIX_EPOCH + core::time::Duration::from_secs_f64(s)
     };
     let atime = at(num_arg(cx, args, 1));
     let mtime = at(num_arg(cx, args, 2));
+    // `lutimes`: a symbolic link's own times cannot be set through the
+    // standard library, so a link reports ENOSYS.
+    let no_follow = cx.to_boolean(arg(args, 3));
     job(move || {
+        if no_follow && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return sys(errno_named("ENOSYS"), "lutime", Some(&p), None);
+        }
         let times = fs::FileTimes::new().set_accessed(atime).set_modified(mtime);
         let r = OpenOptions::new()
             .write(true)
             .open(&p)
             .or_else(|_| File::open(&p))
             .and_then(|f| f.set_times(times));
-        done(r.map(|()| Out::Undef), "utime", &p)
+        let syscall = if no_follow { "lutime" } else { "utime" };
+        done(r.map(|()| Out::Undef), syscall, &p)
     })
 }
 
@@ -1044,6 +1127,8 @@ fn temp_name_entropy(dst: &mut [u8]) {
 fn p_mkdtemp(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let prefix = str_arg(cx, args, 0)?;
+    // (What Node checks: the template.)
+    refuse!(wr(&alloc::format!("{prefix}XXXXXX")));
     job(move || {
         // Owner-only, as mkdtemp(3) creates it: the directory is private until
         // its creator widens it.
@@ -1087,7 +1172,13 @@ fn p_mkdtemp(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 fn p_open(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
     let mode = num_arg(cx, args, 2).map(|m| m as u32);
-    let o = open_options(cx, arg(args, 1), mode)?;
+    let (o, reads, writes) = open_options(cx, arg(args, 1), mode)?;
+    if reads {
+        refuse!(rd(&p));
+    }
+    if writes {
+        refuse!(wr(&p));
+    }
     job(move || match o.open(&p) {
         Ok(f) => Out::Opened(f),
         Err(e) => sys(e, "open", Some(&p), None),
@@ -1200,6 +1291,7 @@ fn id_arg(cx: &mut Ctx<'_>, args: &[NanBox], i: usize) -> Option<u32> {
 /// no owners to change, and (as there in Node) it succeeds doing nothing.
 fn p_chown(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(wr(&p));
     let uid = id_arg(cx, args, 1);
     let gid = id_arg(cx, args, 2);
     let follow = cx.to_boolean(arg(args, 3));
@@ -1303,6 +1395,7 @@ fn p_futimes(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
 /// followed. Each entry is `[name, type, parentPath, relativePath]`.
 fn p_readdir_tree(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(rd(&p));
     job(move || {
         let mut out = Vec::new();
         let mut queue = alloc::collections::VecDeque::new();
@@ -1681,6 +1774,7 @@ fn cp_entry(src: &Path, dest: &Path, sm: &fs::Metadata, key: &str, o: &CpOpts) -
 fn p_cp(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let src = str_arg(cx, args, 0)?;
     let dest = str_arg(cx, args, 1)?;
+    refuse!(rd(&src), wr(&dest), rd(&dest));
     let mut skip = std::collections::HashSet::new();
     let list = arg(args, 9);
     for i in 0..cx.array_len(list).unwrap_or(0) {
@@ -1731,6 +1825,7 @@ fn p_cp_list(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     }
     let src = str_arg(cx, args, 0)?;
     let dest = str_arg(cx, args, 1)?;
+    refuse!(rd(&src), wr(&dest), rd(&dest));
     let deref = cx.to_boolean(arg(args, 2));
     job(move || {
         let mut out = Vec::new();
@@ -1757,6 +1852,7 @@ std::thread_local! {
 /// `dirOpen(path)` — opens a directory stream; its id.
 fn p_dir_open(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<Job, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    refuse!(rd(&p));
     job(move || {
         done(
             fs::read_dir(&p).map(|rd| Out::DirOpened(Box::new(rd))),
@@ -1828,7 +1924,7 @@ const JOBS: [(&str, u32, Prep); 37] = [
     ("link", 2, p_link),
     ("chmod", 2, p_chmod),
     ("truncate", 2, p_truncate),
-    ("utimes", 3, p_utimes),
+    ("utimes", 4, p_utimes),
     ("mkdtemp", 1, p_mkdtemp),
     ("open", 3, p_open),
     ("close", 1, p_close),
@@ -1999,6 +2095,7 @@ fn p_stdin(cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// pid }`; a spawn failure throws a Node-shaped error.
 fn p_spawn(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     use std::process::{Command, Stdio};
+    permission::check(cx, permission::Scope::ChildProcess)?;
     let file = str_arg(cx, args, 0)?;
     let list = arg(args, 1);
     let opts = arg(args, 2);
@@ -2176,6 +2273,7 @@ fn snapshot(path: &Path, recursive: bool) -> Option<HashMap<String, (u64, u64, u
 /// returns the watcher's source id (for `watchClose` / `watchRef`).
 fn p_watch(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    permission::check_fs(cx, &[rd(&p)])?;
     let recursive = cx.to_boolean(arg(args, 1));
     let every = num_arg(cx, args, 2).map_or(50.0, |n| n.clamp(1.0, 3_600_000.0));
     let listener = arg(args, 3);
@@ -2245,6 +2343,7 @@ fn p_watch(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// `null` for a missing file) whenever it changes; returns the source id.
 fn p_watch_file(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
     let p = str_arg(cx, args, 0)?;
+    permission::check_fs(cx, &[rd(&p)])?;
     let every = num_arg(cx, args, 1).map_or(5007.0, |n| n.clamp(1.0, 3_600_000.0));
     let bigint = cx.to_boolean(arg(args, 2));
     let listener = arg(args, 3);

@@ -3,10 +3,15 @@
 // "operations" below): the Sync form runs its primitive inline, while the
 // callback and promise forms run it on the event loop's I/O thread pool and
 // complete on the loop thread, so timers and other JavaScript run meanwhile.
-// No sandbox: like Node, fs reaches the whole filesystem.
+// Like Node, fs reaches the whole filesystem, unless `--permission` is on:
+// the primitives then check each path (src/host/permission.rs), and the few
+// operations written here alone call `permCheck`.
 (function (lib, h) {
 "use strict";
 var g = globalThis;
+// (Only with `--permission`: throws ERR_ACCESS_DENIED for a refused path.)
+var permCheck = h.permission && h.permission.check;
+function denied(e) { return e !== null && typeof e === "object" && e.code === "ERR_ACCESS_DENIED"; }
 var Buf = g.Buffer;
 var stream = lib.stream;
 var defer = typeof g.setImmediate === "function" ? g.setImmediate : function (f) { g.process.nextTick(f); };
@@ -468,23 +473,13 @@ ops.fchown = function (run, fd, uid, gid) {
 };
 ops.fchmod = function (run, fd, mode) { return run("fchmod", [fdArg(fd), modeArg(mode, 0o644)]); };
 ops.futimes = function (run, fd, atime, mtime) { return run("futimes", [fdArg(fd), toSecs(atime), toSecs(mtime)]); };
-// lutimes: a symbolic link's own times cannot be set through the standard
-// library, so a link reports ENOSYS; anything else is `utimes`.
-ops.lutimes = function (run, path, atime, mtime) {
+// lutimes: `utimes` that does not follow a symbolic link (whose own times
+// the host cannot set: ENOSYS).
+ops.lutimes = function (run, path, atime, mtime) { return run("utimes", [toPath(path), toSecs(atime), toSecs(mtime), true]); };
+ops.statfs = function (run, path) {
   var p = toPath(path);
   return run.local(function () {
-    var a = h.stat(p, false, false, false);
-    if ((a[1] & S_IFMT) === S_IFLNK) {
-      var e = codeError(Error, "ENOSYS: function not implemented, lutime '" + p + "'", "ENOSYS");
-      e.errno = -38; e.syscall = "lutime"; e.path = p;
-      throw e;
-    }
-    h.utimes(p, toSecs(atime), toSecs(mtime));
-  });
-};
-ops.statfs = function (run, path) {
-  toPath(path);
-  return run.local(function () {
+    if (permCheck) permCheck("fs.read", p);
     throw codeError(Error, "The statfs() method is not implemented", "ERR_METHOD_NOT_IMPLEMENTED");
   });
 };
@@ -561,7 +556,8 @@ Object.keys(ops).forEach(function (n) {
 fs.realpathSync.native = named(function (path, options) { return fs.realpathSync(path, options); }, "", 2);
 fs.realpath.native = named(function (path, options, callback) { return fs.realpath.apply(null, arguments); }, "", 3);
 fs.existsSync = function existsSync(path) {
-  try { return h.exists(toPath(path)); } catch (e) { return false; }
+  // (A path the permission model refuses throws, as in Node.)
+  try { return h.exists(toPath(path)); } catch (e) { if (denied(e)) throw e; return false; }
 };
 fs.exists = function exists(path, cb) {
   var p;
@@ -875,7 +871,7 @@ function globWalk(patterns, o) {
   var seen = new Set(), out = [];
   var abs = function (rel) { return rel === "" ? o.cwd : rel[0] === "/" || /^[A-Za-z]:/.test(rel) ? rel : o.cwd + "/" + rel; };
   var list = function (rel) {
-    try { return h.readdir(abs(rel), true); } catch (e) { return []; }
+    try { return h.readdir(abs(rel), true); } catch (e) { if (denied(e)) throw e; return []; }
   };
   var emit = function (rel, type) {
     if (seen.has(rel)) return;
@@ -894,7 +890,7 @@ function globWalk(patterns, o) {
     try {
       var m = h.stat(abs(rel), false, false, false)[1] & S_IFMT;
       return DIRENT_TYPES.indexOf(m) > 0 ? DIRENT_TYPES.indexOf(m) : 0;
-    } catch (e) { return -1; }
+    } catch (e) { if (denied(e)) throw e; return -1; }
   };
   var walk = function (rel, segs, i, type) {
     if (!o.withFileTypes && rel !== "" && o.excluded(rel)) return;
@@ -969,6 +965,7 @@ promises.glob = async function* glob(pattern, options) {
 // openAsBlob: the file's contents as a Blob.
 fs.openAsBlob = function openAsBlob(path, opts = undefined) {
   var p = toPath(path);
+  if (permCheck) permCheck("fs.read", p);
   var o = options(opts, { type: "" });
   return promises.readFile(p).then(function (b) { return new g.Blob([b], { type: String(o.type) }); });
 };
