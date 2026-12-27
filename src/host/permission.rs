@@ -640,6 +640,7 @@ fn arg(args: &[NanBox], i: usize) -> NanBox {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn grant(values: &[&str], cwd: &str) -> Grant {
         let v: Vec<String> = values.iter().map(|s| s.to_string()).collect();
         Grant::of(&v, cwd)
@@ -649,7 +650,9 @@ mod tests {
     #[test]
     fn rules_follow_nodes_path_forms() {
         let dir = std::env::temp_dir();
+        // macOS's temp dir ends in `/`, which `{dir}x` below must not keep.
         let dir = dir.to_string_lossy();
+        let dir = dir.trim_end_matches('/');
         // An existing directory grants itself and what is under it.
         let g = grant(&[&dir], "/");
         assert!(g.allows(&dir));
