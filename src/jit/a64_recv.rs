@@ -425,12 +425,36 @@ pub(super) fn plan(ops: &[Op], entries: &[usize], base: i64) -> Plan {
             if let Some(end) = loop_end[pc]
                 && (loop_carry_enabled() || (pc..=end).all(|q| calm_at(ops, q)))
             {
+                // (Each receiver once, then one pass over the loop for the
+                // registers it writes: at most `CANDS` of them, the rest as
+                // before.)
+                const CANDS: usize = 16;
+                let mut cands = [(0 as Reg, Family::Obj); CANDS];
+                let mut n = 0;
                 for o in &ops[pc..=end] {
-                    if let Some((r, f)) = site_recv(o)
-                        && !ops[pc..=end].iter().any(|w| writes(w, r))
-                        && !known.iter().any(|k| k.0 == (r, f))
+                    if let Some(rf) = site_recv(o)
+                        && !cands[..n].contains(&rf)
+                        && !known.iter().any(|k| k.0 == rf)
                     {
-                        known.push(((r, f), None));
+                        if n < CANDS {
+                            cands[n] = rf;
+                            n += 1;
+                        } else if !ops[pc..=end].iter().any(|w| writes(w, rf.0)) {
+                            known.push((rf, None));
+                        }
+                    }
+                }
+                let mut written = 0u32;
+                for w in &ops[pc..=end] {
+                    for (i, &(r, _)) in cands[..n].iter().enumerate() {
+                        if written & (1 << i) == 0 && writes(w, r) {
+                            written |= 1 << i;
+                        }
+                    }
+                }
+                for (i, &rf) in cands[..n].iter().enumerate() {
+                    if written & (1 << i) == 0 {
+                        known.push((rf, None));
                     }
                 }
             }

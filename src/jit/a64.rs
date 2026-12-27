@@ -161,6 +161,10 @@ enum Fix {
     Adr,
 }
 
+/// The literal pool's length from which [`A64Assembler::mov_wide`] finds a
+/// value through an index rather than by a search.
+const LIT_INDEX_FROM: usize = 32;
+
 /// The AArch64 machine-code emitter (AAPCS64 calling convention for the
 /// code that calls or is called by Rust).
 #[derive(Default)]
@@ -181,6 +185,9 @@ pub(crate) struct A64Assembler {
     /// 64-bit value a `ldr` (literal) loads, with the label of its word,
     /// laid out after the code by [`finish`](Self::finish).
     lits: Vec<(u64, Label)>,
+    /// Each pool value's label, by value, once the pool holds
+    /// [`LIT_INDEX_FROM`] words (a body may hold thousands).
+    lit_index: alloc::collections::BTreeMap<u64, Label>,
     /// The inlined activation the code emitted now runs in, made concrete
     /// before every call (see [`PreCall`]).
     pre_call: Option<PreCall>,
@@ -985,11 +992,24 @@ impl A64Assembler {
             self.mov_imm(d, v);
             return;
         }
-        let label = match self.lits.iter().find(|(w, _)| *w == v) {
-            Some(&(_, l)) => l,
+        // (A short pool is searched; a long one, from `LIT_INDEX_FROM`
+        // words on, through its index.)
+        let found = if self.lits.len() < LIT_INDEX_FROM {
+            self.lits.iter().find(|(w, _)| *w == v).map(|&(_, l)| l)
+        } else {
+            if self.lit_index.is_empty() {
+                self.lit_index = self.lits.iter().copied().collect();
+            }
+            self.lit_index.get(&v).copied()
+        };
+        let label = match found {
+            Some(l) => l,
             None => {
                 let l = self.new_label();
                 self.lits.push((v, l));
+                if !self.lit_index.is_empty() {
+                    self.lit_index.insert(v, l);
+                }
                 l
             }
         };
