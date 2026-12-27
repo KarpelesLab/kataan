@@ -802,6 +802,12 @@ const __kataan_cjs = globalThis.__kataan_cjs_host.api;
 delete globalThis.__kataan_cjs_host;
 "#;
 
+/// The permission model's `ERR_ACCESS_DENIED` for a read of `path` (with
+/// its `code`, `permission` and `resource`), when it refuses it.
+fn refusal(cx: &mut Ctx<'_>, path: &str) -> Option<NanBox> {
+    super::permission::check_fs(cx, &[(super::permission::Access::Read, path)]).err()
+}
+
 /// A resolution failure as a JS `Error` carrying Node's `code`.
 fn coded_error(cx: &mut Ctx<'_>, message: &str, code: &str) -> NanBox {
     let e = cx.error(message);
@@ -860,7 +866,12 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
         };
         match r.resolve(&spec, Path::new(&dir), kind) {
             Ok(res) => Ok(cx.string(&resolved_key(&res))),
-            Err(e) => Err(coded_error(cx, &e.message, e.code)),
+            // (A read the permission model refused: Node's error for it.)
+            Err(e) => Err(e
+                .resource
+                .as_deref()
+                .and_then(|p| refusal(cx, p))
+                .unwrap_or_else(|| coded_error(cx, &e.message, e.code))),
         }
     });
     let r = resolver.clone();
@@ -998,7 +1009,10 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
     if let Some(map) = IMPORT_MAP.get() {
         resolver.set_import_map(map.clone());
     }
-    let host = NodeModuleHost { resolver };
+    let host = NodeModuleHost {
+        resolver,
+        refused: Rc::default(),
+    };
     interp.set_module_host(Rc::new(host.clone()));
     host
 }
@@ -1219,6 +1233,10 @@ pub fn define_eval_globals(interp: &mut Interp, commonjs: bool) -> Result<NanBox
 #[derive(Clone)]
 pub struct NodeModuleHost {
     resolver: Rc<Resolver>,
+    /// The read the permission model just refused a resolution or a load:
+    /// (the failure's message, the file), for its error value
+    /// ([`ModuleHost::failure_value`]).
+    refused: Rc<core::cell::RefCell<Option<(String, String)>>>,
 }
 
 impl NodeModuleHost {
@@ -1226,6 +1244,14 @@ impl NodeModuleHost {
     #[must_use]
     pub fn resolver(&self) -> &Resolver {
         &self.resolver
+    }
+
+    /// The permission model's check of the loader's read of the module file
+    /// `key` (the refusal noted for [`ModuleHost::failure_value`]).
+    fn read_allowed(&self, key: &str) -> Result<(), String> {
+        super::permission::module_read(key).inspect_err(|m| {
+            *self.refused.borrow_mut() = Some((m.clone(), key.to_string()));
+        })
     }
 
     /// What the import map (`--import-map`) maps `specifier`, imported from
@@ -1409,7 +1435,12 @@ impl ModuleHost for NodeModuleHost {
         self.resolver
             .resolve(specifier, &base, Kind::Import)
             .map(|r| resolved_key(&r))
-            .map_err(|e| e.message)
+            .map_err(|e| {
+                if let Some(file) = e.resource {
+                    *self.refused.borrow_mut() = Some((e.message.clone(), file));
+                }
+                e.message
+            })
     }
 
     fn load(&self, key: &str) -> Result<String, String> {
@@ -1457,7 +1488,7 @@ impl ModuleHost for NodeModuleHost {
         if let Some(name) = key.strip_prefix("node:") {
             return self.builtin_facade(name);
         }
-        super::permission::module_read(key)?;
+        self.read_allowed(key)?;
         let read = || {
             super::resolve::read_source(Path::new(key)).map_err(|e| match e {
                 super::resolve::SourceError::Syntax(m) => m,
@@ -1483,7 +1514,16 @@ impl ModuleHost for NodeModuleHost {
     }
 
     fn load_bytes(&self, key: &str) -> Result<Vec<u8>, String> {
+        self.read_allowed(key)?;
         std::fs::read(key).map_err(|e| alloc::format!("cannot load module {key}: {e}"))
+    }
+
+    fn failure_value(&self, interp: &mut Interp, message: &str) -> Option<NanBox> {
+        let (refused, file) = self.refused.borrow_mut().take()?;
+        if refused != message {
+            return None;
+        }
+        interp.with_ctx(|cx| refusal(cx, &file))
     }
 }
 

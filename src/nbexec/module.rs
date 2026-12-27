@@ -105,6 +105,15 @@ pub trait ModuleHost {
             file_url_of_path(&key)
         })
     }
+
+    /// The value to throw for the failure `message` that [`Self::resolve`]
+    /// or a load just returned, when the host has a richer one than an
+    /// error with that message (Node's `ERR_ACCESS_DENIED` with its `code`,
+    /// `permission` and `resource`, say). The default has none.
+    fn failure_value(&self, interp: &mut Interp, message: &str) -> Option<NanBox> {
+        let _ = (interp, message);
+        None
+    }
 }
 
 /// A [`ModuleHost`] that resolves `import` specifiers as paths relative to the
@@ -738,12 +747,12 @@ impl Interp {
         let record = if type_attr == Some("bytes") {
             let bytes = host
                 .load_bytes(module_load_path(key))
-                .map_err(|e| self.module_load_error(&e))?;
+                .map_err(|e| self.host_failure(host, &e, Self::module_load_error))?;
             self.build_bytes_module(key, &bytes)
         } else {
             let source = host
                 .load_typed(module_load_path(key), type_attr)
-                .map_err(|e| self.module_load_error(&e))?;
+                .map_err(|e| self.host_failure(host, &e, Self::module_load_error))?;
             match type_attr {
                 Some("json") => self.build_json_module(key, &source)?,
                 Some("text") => self.build_text_module(key, &source),
@@ -769,6 +778,20 @@ impl Interp {
             r.status = Status::Loaded;
         }
         Ok(())
+    }
+
+    /// A failure `message` the host returned, as the value it has for it
+    /// ([`ModuleHost::failure_value`]), else as `plain` makes it.
+    fn host_failure(
+        &mut self,
+        host: &dyn ModuleHost,
+        message: &str,
+        plain: fn(&mut Self, &str) -> ExecError,
+    ) -> ExecError {
+        match host.failure_value(self, message) {
+            Some(v) => ExecError::Throw(v),
+            None => plain(self, message),
+        }
     }
 
     /// A host module-*loading* failure (the file could not be read / the host has
@@ -942,7 +965,7 @@ impl Interp {
         let resolve = |spec: &str, type_attr: Option<&str>, this: &mut Self| {
             host.resolve(spec, Some(key))
                 .map(|dep| module_map_key(&dep, type_attr))
-                .map_err(|e| this.syntax_error(&e))
+                .map_err(|e| this.host_failure(host, &e, Self::syntax_error))
         };
 
         for entry in st.entries {
@@ -2306,7 +2329,7 @@ impl Interp {
             let type_attr = this.import_call_attributes_type(options)?;
             let dep = host
                 .resolve(&spec_str, referrer.as_deref())
-                .map_err(|e| this.type_error(&e))?;
+                .map_err(|e| this.host_failure(&*host, &e, Self::type_error))?;
             Ok((module_map_key(&dep, type_attr.as_deref()), type_attr))
         })(self);
         match resolved {
@@ -3318,7 +3341,7 @@ impl Interp {
                 let resolved: Result<String, ExecError> = (|this: &mut Self| {
                     let spec_str = this.coerce_to_string(spec)?;
                     host.resolve(&spec_str, referrer.as_deref())
-                        .map_err(|e| this.type_error(&e))
+                        .map_err(|e| this.host_failure(&*host, &e, Self::type_error))
                 })(self);
                 match resolved {
                     Ok(dep) => self.start_dynamic_import_deferred(&dep, promise),

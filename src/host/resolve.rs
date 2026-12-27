@@ -302,14 +302,45 @@ pub struct ResolveError {
     pub code: &'static str,
     /// A readable message.
     pub message: String,
+    /// For `ERR_ACCESS_DENIED` (the permission model): the file whose read
+    /// it refused.
+    pub resource: Option<String>,
 }
 
 impl ResolveError {
-    fn not_found(spec: &str, base: &Path) -> Self {
+    fn new(code: &'static str, message: String) -> Self {
         ResolveError {
-            code: "MODULE_NOT_FOUND",
-            message: alloc::format!("Cannot find module '{spec}' from '{}'", base.display()),
+            code,
+            message,
+            resource: None,
         }
+    }
+
+    fn not_found(spec: &str, base: &Path) -> Self {
+        Self::new(
+            "MODULE_NOT_FOUND",
+            alloc::format!("Cannot find module '{spec}' from '{}'", base.display()),
+        )
+    }
+
+    /// Under `--permission`, the refusal to read the `package.json` of the
+    /// package directory `dir`, which Node reads first to resolve the
+    /// package: its `ERR_ACCESS_DENIED`.
+    fn refused(dir: &Path) -> Option<Self> {
+        #[cfg(feature = "module")]
+        if super::permission::enabled() {
+            let p = dir.join("package.json").to_string_lossy().into_owned();
+            if super::permission::fs_refusal(&[(super::permission::Access::Read, &p)]).is_some() {
+                return Some(ResolveError {
+                    code: "ERR_ACCESS_DENIED",
+                    message: String::from("Access to this API has been restricted"),
+                    resource: Some(p),
+                });
+            }
+        }
+        #[cfg(not(feature = "module"))]
+        let _ = dir;
+        None
     }
 }
 
@@ -669,10 +700,10 @@ impl Resolver {
             return if self.is_builtin(name) {
                 Ok(Resolved::Builtin(name.to_string()))
             } else {
-                Err(ResolveError {
-                    code: "ERR_UNKNOWN_BUILTIN_MODULE",
-                    message: alloc::format!("No such built-in module: {spec}"),
-                })
+                Err(ResolveError::new(
+                    "ERR_UNKNOWN_BUILTIN_MODULE",
+                    alloc::format!("No such built-in module: {spec}"),
+                ))
             };
         }
         // `node:test` (and `node:test/reporters`, `node:sea`) are reachable
@@ -763,9 +794,11 @@ impl Resolver {
         base: &Path,
         kind: Kind,
     ) -> Result<Resolved, ResolveError> {
-        let (name, sub) = split_package_name(spec).ok_or_else(|| ResolveError {
-            code: "ERR_INVALID_MODULE_SPECIFIER",
-            message: alloc::format!("Invalid module specifier '{spec}'"),
+        let (name, sub) = split_package_name(spec).ok_or_else(|| {
+            ResolveError::new(
+                "ERR_INVALID_MODULE_SPECIFIER",
+                alloc::format!("Invalid module specifier '{spec}'"),
+            )
         })?;
         let subpath = alloc::format!(".{sub}");
         if let Some(pkg) = self.nearest_package(base)
@@ -806,6 +839,11 @@ impl Resolver {
         spec: &str,
     ) -> Option<Result<Resolved, ResolveError>> {
         let dir = root.join(name);
+        // (Node reads the `package.json` first: with the permission model,
+        // a refused read is the resolution's error.)
+        if let Some(e) = ResolveError::refused(&dir) {
+            return Some(Err(e));
+        }
         if !dir.is_dir() {
             // `require` takes a file there too (`node_modules/x.js`).
             if kind == Kind::Require && sub.is_empty() {
@@ -850,6 +888,7 @@ impl Resolver {
             Some(r) => Ok(r),
             None => Err(ResolveError {
                 code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+                resource: None,
                 message: if subpath == "." {
                     alloc::format!(
                         "No \"exports\" main defined in {}/package.json (resolving '{spec}')",
@@ -874,6 +913,7 @@ impl Resolver {
     ) -> Result<Resolved, ResolveError> {
         let not_defined = || ResolveError {
             code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+            resource: None,
             message: alloc::format!(
                 "Package import specifier '{spec}' is not defined (from '{}')",
                 base.display()
@@ -973,10 +1013,10 @@ impl Resolver {
                     if p.is_file() {
                         Ok(Some(Resolved::File(canonical(&p))))
                     } else {
-                        Err(ResolveError {
-                            code: "MODULE_NOT_FOUND",
-                            message: alloc::format!("Cannot find module '{}'", p.display()),
-                        })
+                        Err(ResolveError::new(
+                            "MODULE_NOT_FOUND",
+                            alloc::format!("Cannot find module '{}'", p.display()),
+                        ))
                     }
                 } else if imports
                     && !t.starts_with('/')
@@ -1021,6 +1061,7 @@ impl Resolver {
 fn invalid_target(t: &str, pkg_dir: &Path) -> ResolveError {
     ResolveError {
         code: "ERR_INVALID_PACKAGE_TARGET",
+        resource: None,
         message: alloc::format!(
             "Invalid package target '{t}' in {}/package.json",
             pkg_dir.display()

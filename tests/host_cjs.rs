@@ -689,3 +689,32 @@ fn import_map_flag() {
     );
     assert!(out.status.success(), "stderr: {stderr}");
 }
+
+/// Under the permission model (`--permission --allow-fs-read=<the main
+/// file>`), the loader's refused reads are Node's `ERR_ACCESS_DENIED`
+/// errors, with `permission` and `resource`: a package's `package.json`
+/// (read first to resolve it) and an ES module's source, for `require` and
+/// `import()` alike.
+#[test]
+fn loader_reads_under_the_permission_model() {
+    let main = fixture("esmperm/main.cjs");
+    let main = main.to_str().expect("utf-8 path");
+    let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .args([
+            "--permission",
+            &format!("--allow-fs-read={main}"),
+            "run",
+            main,
+        ])
+        .current_dir(std::env::temp_dir())
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .expect("spawn kataan");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected("esmperm/main.cjs"),
+        "stderr: {stderr}"
+    );
+    assert!(out.status.success(), "stderr: {stderr}");
+}

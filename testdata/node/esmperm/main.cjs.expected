@@ -1,0 +1,4 @@
+require pkg Error ERR_ACCESS_DENIED FileSystemRead node_modules/pkg/package.json Access to this API has been restricted
+require ./e.mjs Error ERR_ACCESS_DENIED FileSystemRead e.mjs Access to this API has been restricted
+import ./e.mjs Error ERR_ACCESS_DENIED FileSystemRead e.mjs Access to this API has been restricted
+import pkg Error ERR_ACCESS_DENIED FileSystemRead node_modules/pkg/package.json Access to this API has been restricted
