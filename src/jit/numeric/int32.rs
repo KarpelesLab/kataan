@@ -3407,7 +3407,6 @@ impl NumGen {
             }
         }
         self.int_clean_ok = saved && self.spec_int_mode();
-        self.fcarry_after(a);
         if core::mem::take(&mut self.int_reload) {
             // (Those it reads last need not, nor its result.)
             let pc = self.cur_pc;

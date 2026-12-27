@@ -15,8 +15,9 @@ fn run(src: &str) -> String {
     interp.realm().to_display_string(value)
 }
 
-/// A carried field whose receiver register is a move of a loop-invariant
-/// one (an inlined accessor's `this`, `const q = o` in the loop): aliases,
+/// A loop's read-modify-write of a field whose receiver register is a
+/// move of a loop-invariant one (an inlined accessor's `this`, `const q =
+/// o` in the loop): aliases,
 /// a field that stops being a Number, values that are no int32, a moved
 /// receiver whose source binding the loop reassigns, and an accessor
 /// replaced partway.
@@ -126,8 +127,8 @@ fn int_property_read_copies() {
     assert_eq!(run(src), "365474040 76 128849019690 0 360 -30 9 18 2243 0");
 }
 
-/// Carried fields in loops with branches of their own
-/// (`plan_carried_fields`): a store on some iterations only, a value
+/// A field read back after its store in loops with branches of their
+/// own: a store on some iterations only, a value
 /// computed on every path but stored on one, two stores of the key on
 /// different paths, a store through a register that is sometimes the same
 /// object, a field that stops being a Number, an exit after the store, and
