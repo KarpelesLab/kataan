@@ -13032,8 +13032,8 @@ impl JitFunction {
         // A speculative loop's fast version's `GetProp` misses that try the
         // site's chain cache (an inherited data property, or a key on no
         // object of the chain) before leaving: `(entry, the leave, the
-        // site, receiver register, where the value goes on (else `dst` and
-        // `done`), and its run-proved answer's slot and entry.
+        // site, receiver register, and where the value goes on (else `dst`
+        // and `done`).
         #[allow(clippy::type_complexity)]
         let mut cold_spec_gets: Vec<(
             Label,
@@ -13041,7 +13041,6 @@ impl JitFunction {
             *const props::MethodSite,
             u16,
             (Option<Label>, u16, Label),
-            Option<(i32, Label)>,
         )> = Vec::new();
         // The native-call entry (`call_seq::emit_native_entry`), falling
         // through into the body (the interpreter's entry above jumps over
@@ -17838,7 +17837,7 @@ impl JitFunction {
                             let done = a.new_label();
                             let (text, found, absent) =
                                 (a.new_label(), a.new_label(), a.new_label());
-                            let (got, have) = (a.new_label(), a.new_label());
+                            let got = a.new_label();
                             // Tested only by the `JumpIfFalse` right after
                             // (`NumGen::fused_branch`): the answer branches
                             // there itself (`false` to the test's target,
@@ -17850,15 +17849,6 @@ impl JitFunction {
                             let fz_direct =
                                 fz.and_then(|f| num.direct_from(&labels, op_idx + 1, f.target));
                             let fz_to = fz.map(|_| fz_direct.unwrap_or_else(|| a.new_label()));
-                            // A run-proved answer (`numeric::plan_answer_proofs`):
-                            // once given in this run of the fast version, the
-                            // same, from its frame slot.
-                            let proof = bail.and(num.answer_run_proof(op_idx));
-                            if let Some(ps) = proof {
-                                a.g_load(call_seq::r::RAX, call_seq::r::RBP, ps);
-                                a.g_test(call_seq::r::RAX);
-                                a.g_jcc(call_seq::cc::NE, have);
-                            }
                             a.load_rax(disp(*key));
                             a.p_cmp_handle_floor(call_seq::r::RAX);
                             a.g_jcc(call_seq::cc::B, slow);
@@ -17910,10 +17900,6 @@ impl JitFunction {
                             a.bind(absent);
                             a.movabs_rax(NanBox::boolean(false).to_bits() as i64);
                             a.bind(got);
-                            if let Some(ps) = proof {
-                                a.g_store(call_seq::r::RBP, ps, call_seq::r::RAX);
-                            }
-                            a.bind(have);
                             // (The slow paths come back here with the
                             // boolean stored and in `rax`, when fused.)
                             match fz_to {
@@ -17924,7 +17910,7 @@ impl JitFunction {
                                 }
                                 None => a.store_rax(disp(*dst)),
                             }
-                            let back = if fz.is_some() { have } else { done };
+                            let back = if fz.is_some() { got } else { done };
                             if bail.is_none() {
                                 let cold = a.cold_begin();
                                 // What the heap alone decides (an element of a
@@ -18304,26 +18290,12 @@ impl JitFunction {
                     let known = s.baked.filter(|b| shape_known(op_idx, b.shape));
                     let verify = known.map(|_| a.new_label());
                     // A speculative loop's fast version's miss may try the
-                    // site's chain cache (see the miss path, below), and a
-                    // key found on no object of the chain there is a
-                    // run-proved answer (`numeric::plan_answer_proofs`):
-                    // once found so in this run of the fast version,
-                    // `undefined` from its frame slot, with no walk (so
-                    // not for a site whose walk a later one relies on).
+                    // site's chain cache (see the miss path, below).
                     let spec_chain = num.spec_bail(&mut a, op_idx).is_some()
                         && !s.method_ptr.is_null()
                         && s.baked.is_none()
                         && !num.keeps_si_di(op_idx)
                         && rc.sites[op_idx].is_none_or(|p| !shape_ways.contains(&p.way));
-                    let answer = num
-                        .answer_run_proof(op_idx)
-                        .filter(|_| spec_chain && !relied(op_idx))
-                        .map(|ps| (ps, a.new_label()));
-                    if let Some((ps, proven)) = answer {
-                        a.g_load(call_seq::r::RAX, call_seq::r::RBP, ps);
-                        a.g_test(call_seq::r::RAX);
-                        a.g_jcc(call_seq::cc::NE, proven);
-                    }
                     // `while (q.link) q = q.link`: while the next object has
                     // the way's layout, hop straight to it (`chase`).
                     if chase_at[op_idx]
@@ -18618,7 +18590,6 @@ impl JitFunction {
                                 s.method_ptr,
                                 obj,
                                 (hit_back, dst, done),
-                                answer,
                             ));
                         } else {
                             cold_bails.push((helper, bail));
@@ -21894,9 +21865,7 @@ impl JitFunction {
             a.p_fill_way(rc_key(w), rc_cell(w), rc_delta(w, recv));
             a.jmp(back);
         }
-        for (entry, miss, site, obj, (back, dst, done), answer) in
-            core::mem::take(&mut cold_spec_gets)
-        {
+        for (entry, miss, site, obj, (back, dst, done)) in core::mem::take(&mut cold_spec_gets) {
             a.dbg_mark("x-chain");
             a.bind(entry);
             a.p_method_lookup(
@@ -21907,17 +21876,6 @@ impl JitFunction {
                 miss,
                 None,
             );
-            // (An absent entry's `undefined`: the answer for the rest of
-            // this run.)
-            let deliver = a.new_label();
-            if let Some((ps, _)) = answer {
-                a.p_hit_absent_or(deliver);
-                a.g_store(call_seq::r::RBP, ps, call_seq::r::RAX);
-            }
-            a.bind(deliver);
-            if let Some((_, proven)) = answer {
-                a.bind(proven);
-            }
             match back {
                 Some(back) => a.jmp(back),
                 None => {
