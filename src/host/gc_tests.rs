@@ -180,6 +180,57 @@ fn deferred_group_installs_collect_and_keep_what_their_callers_hold() {
     }
 }
 
+/// An ES module graph `require()` evaluates from inside its host call
+/// collects while it runs — its module bodies, the CommonJS module it
+/// imports and the ES module that one `require()`s in turn (a nested
+/// call) — and what the caller and the graph hold survives.
+#[test]
+fn a_required_es_module_graph_collects() {
+    let dir = std::env::temp_dir().join(format!("kataan-gc-require-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let churn = churn();
+    for (name, body) in [
+        (
+            "a.mjs",
+            format!("import b from './b.cjs';\n{churn}\nexport const v = b + 1;\n"),
+        ),
+        (
+            "b.cjs",
+            format!("const c = require('./c.mjs');\n{churn}\nmodule.exports = c.w * 2;\n"),
+        ),
+        ("c.mjs", format!("{churn}\nexport const w = [20][0];\n")),
+    ] {
+        std::fs::write(dir.join(name), body).expect("write module");
+    }
+    let from = dir.join("x.js");
+    let mut interp = cli_interp(false);
+    run_on(
+        &mut interp,
+        &format!(
+            "function f() {{
+               var keep = {{ v: 42, deep: [{{ s: 'k' }}] }};
+               // (Garbage made with no safepoint: the trigger is due.)
+               JSON.parse('[' + '{{}},'.repeat(99) + '{{}}]');
+               var r = __kataan_cjs.createRequire({from:?});
+               var c0 = gcCycles();
+               var ns = r('./a.mjs');
+               var c1 = gcCycles();
+               return [keep.v, keep.deep[0].s, ns.v, c1 - c0].join();
+             }}
+             0",
+            from = from.to_string_lossy()
+        ),
+    );
+    interp.realm_mut().pin_gc_threshold(64);
+    let got = run_on(&mut interp, "f()");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (head, ran) = got.rsplit_once(',').expect("result");
+    assert_eq!(head, "42,k,41");
+    assert_eq!(interp.realm().gc_verify_hits(), 0);
+    let ran: u32 = ran.parse().expect("count");
+    assert!(ran > 0, "no collection while the graph evaluated");
+}
+
 /// A heavy script the host runs from inside a call — through
 /// `cjs::run_source` (the bundled modules' path) or `support::run_prelude`
 /// (the preludes') — collects its own garbage, its caller's frame intact;

@@ -78,7 +78,7 @@ impl Interp {
             return Err(self.coded_error(ASYNC_MESSAGE, "ERR_REQUIRE_ASYNC_MODULE"));
         }
         if fresh {
-            self.evaluate_module_now(key)?;
+            self.with_require_body_gc(|this| this.evaluate_module_now(key))?;
         } else if state != Some((Status::Evaluated, true)) {
             let mut m = alloc::format!("Cannot require() ES Module {key} in a cycle.");
             if let Some(p) = parent {
@@ -175,6 +175,22 @@ impl Interp {
             self.evaluate_module_now(&facade)?;
         }
         self.namespace_object(&facade)
+    }
+
+    /// Runs `f`, the evaluation a `require()` makes from inside its host
+    /// call, its module bodies collecting when that call may (as a script
+    /// the call runs does: `Interp::with_rooted_run`). The frames below hold
+    /// no heap value across it but what the module graph roots itself.
+    fn with_require_body_gc<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_rooted_run(&[], |this, collect| {
+            if !collect {
+                return f(this);
+            }
+            let outer = this.modules.body_gc.replace(this.call_serial);
+            let r = f(this);
+            this.modules.body_gc = outer;
+            r
+        })
     }
 
     /// An `Error` with Node's `code`.
