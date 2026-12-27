@@ -583,20 +583,6 @@ const U16_LEN_UNKNOWN: usize = usize::MAX;
 /// stored as one new leaf rather than a `Concat` node.
 const SMALL_JOIN: usize = 64;
 
-/// Whether a short slice copy records its UTF-16 length
-/// (`KATAAN_SLICE_UNITS=0` leaves it to be counted on first use).
-fn slice_units_on() -> bool {
-    #[cfg(feature = "std")]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("KATAAN_SLICE_UNITS").is_none_or(|v| v != "0"))
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        true
-    }
-}
-
 impl Rope {
     /// An empty rope.
     #[must_use]
@@ -1685,13 +1671,7 @@ impl Rope {
         }
         // A copy records the units it holds (known here), so its `.length`
         // or a concatenation with it needs no count.
-        let copy = |b: &[u8]| {
-            if slice_units_on() {
-                Rope::from_bytes_units(b, units)
-            } else {
-                Rope::from_bytes(b)
-            }
-        };
+        let copy = |b: &[u8]| Rope::from_bytes_units(b, units);
         let (base, base_start) = match &*self.0 {
             Node::Slice { base, start, .. } => (base, *start),
             Node::Leaf(..) | Node::Build { .. } => (self, 0),
