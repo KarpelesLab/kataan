@@ -548,7 +548,7 @@ fn append(a: &mut A64Assembler, cl: &super::coll::CollLayout, (set, val): (bool,
 /// After [`hash_probe`] found no entry for the key (`POS` the empty slot it
 /// ended on, `H32` the folded hash): the entry appended and indexed there
 /// as `Realm::coll_fast` would do it, when the index need not grow first
-/// (`CollIndex::insert_at`'s test), the entries have spare capacity and
+/// (`CollIndex::insert`'s growth test), the entries have spare capacity and
 /// the position packs in 32 bits; else to `miss`, nothing done. Clobbers
 /// `x0`, `x1`, `x9..x11`.
 fn insert_indexed(a: &mut A64Assembler, c: &CollA64, (set, val): (bool, u16), miss: Label) {

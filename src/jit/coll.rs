@@ -918,7 +918,7 @@ impl X64Assembler {
     /// the entries' spare capacity, one live entry more, and the packed slot
     /// (`hash32 << 32 | position + 1`) stored at the empty slot the probe
     /// ended on, one used slot more, when the index need not grow first
-    /// (`CollIndex::insert_at`'s test). Either only when the write barrier
+    /// (`CollIndex::insert`'s growth test). Either only when the write barrier
     /// has nothing to do for the key or the value (checked before the
     /// probe). The result is the receiver. Anything
     /// else to `probe` (the helper's update), with nothing done. Placed out

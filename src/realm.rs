@@ -6411,34 +6411,33 @@ impl Realm {
     /// [`collection_find_ro`](Self::collection_find_ro) of a collection
     /// with a hash index (`map`, over `entries`) for a String or Number
     /// `key`, its cell read once for both the hash and the compares: the
-    /// position found (if any), the key's hash and, on a miss, the index
-    /// slot an insert of it takes (`CollIndex::find_free`). `None` for any
-    /// other key (the general path's).
+    /// position found (if any) and the key's hash. `None` for any other key
+    /// (the general path's).
     #[inline]
     pub(super) fn coll_probe_lean(
         &self,
         map: &coll_index::CollIndex,
         entries: &[(NanBox, NanBox)],
         key: NanBox,
-    ) -> Option<(Option<usize>, u64, usize)> {
+    ) -> Option<(Option<usize>, u64)> {
         let bits = key.to_bits();
         if let Some(n) = key.as_number() {
             let hash = coll_num_hash(n);
-            let (pos, free) = map.find_free(hash, |i| {
+            let pos = map.find(hash, |i| {
                 entries.get(i).is_some_and(|(k, _)| {
                     k.to_bits() == bits
                         || k.as_number()
                             .is_some_and(|m| m == n || (m.is_nan() && n.is_nan()))
                 })
             });
-            return Some((pos, hash, free));
+            return Some((pos, hash));
         }
         let Some(Cell::Str(r)) = self.heap.get_hot(Handle::from_raw(key.as_handle()?)) else {
             return None;
         };
         let hash = coll_str_hash(r);
         // (A String equals only a String; a tombstone's hole is no handle.)
-        let (pos, free) = map.find_free(hash, |i| {
+        let pos = map.find(hash, |i| {
             entries.get(i).is_some_and(|(k, _)| {
                 k.to_bits() == bits
                     || k.as_handle().is_some_and(|h| {
@@ -6447,7 +6446,7 @@ impl Realm {
                     })
             })
         });
-        Some((pos, hash, free))
+        Some((pos, hash))
     }
 
     /// The index of the entry whose key is `SameValueZero`-equal to `key`, using
