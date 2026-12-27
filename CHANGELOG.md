@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/KarpelesLab/kataan/compare/v0.0.12...v0.0.13) - 2026-12-27
+
+### Added
+
+- *(module)* the loader's refused reads are Node's ERR_ACCESS_DENIED
+- *(module)* --import-map=<file> for ES module imports
+- *(resolve)* NODE_PATH and the global folders for require
+- *(module)* .wasm ES-module imports, on by default
+- *(module)* synchronous require(esm), as Node 22.12+ does it
+- *(host)* the permission model for processes, workers, WASI, modules
+- *(host/fs)* node:fs under the permission model
+- *(host)* Node's permission model: its flags, process.permission
+
+### Fixed
+
+- *(module)* a graph require() evaluates collects garbage
+- *(test/permission)* no needless borrow of the trimmed temp dir
+- *(test/permission)* the path-rule test holds on macOS and builds on Windows
+- *(jit/aarch64)* baked any-value stores read their layout and slot
+
+### Other
+
+- *(roadmap)* the switch audit ran; its borderline switches await a decision
+- *(nbvm)* drop the early string-index probe (KATAAN_STR_INDEX)
+- *(realm)* drop the all-ASCII concat length scan (KATAAN_CONCAT_ASCII_LEN)
+- *(rope)* drop the slice-units switch (KATAAN_SLICE_UNITS)
+- *(realm)* drop the lean probe's insert slot (KATAAN_JIT_COLLINSERT)
+- *(jit)* drop the String-key read memo (KATAAN_JIT_KEYREUSE)
+- *(jit)* drop the absolute disp32 static load (KATAAN_JIT_ABSLOAD)
+- *(jit/numeric)* hoist invariant prefixes of innermost loops only (drop KATAAN_JIT_OUTERLICM)
+- *(jit/numeric)* drop the hoisted array's row memo (KATAAN_JIT_ROWMEMO)
+- *(jit/numeric)* drop moved receivers' class (KATAAN_JIT_RCLASSMOVE)
+- *(jit)* reset the global binding cache one way (drop KATAAN_JIT_GPFIRST)
+- *(jit)* drop the class-construction store keys (KATAAN_JIT_CLASSKEYS)
+- *(jit)* drop the varying-receiver guess for method read proofs (KATAAN_JIT_GMSTABLE)
+- *(jit/numeric)* drop int32 named property reads (KATAAN_JIT_INTPROP)
+- *(jit/numeric)* drop run-proved answers (KATAAN_JIT_APROOF)
+- *(jit/numeric)* drop run-proved property sites (KATAAN_JIT_PPROOF)
+- *(jit/numeric)* drop carried fields (KATAAN_JIT_FCARRY, _FCARRYBR)
+- *(jit)* count headerless activations at the call (drop KATAAN_JIT_LAZYHID)
+- *(jit)* drop scalar replacement of `arguments` (KATAAN_JIT_SCALAR_ARGS)
+- *(module)* the loader's permission test is Unix-only, as the model's are
+- *(roadmap)* the module system's remaining edges
+- *(roadmap)* the permission model's remaining edges
+- *(permission)* fixtures recorded from Node 22.13.1
+- *(roadmap)* aarch64 after the baked-store fix and the call-sequence work
+- *(jit/aarch64)* literal pool index, a linear receiver-cache plan
+- *(jit/aarch64)* activation limits proof, shorter common sequences
+- *(jit/aarch64)* receiver ways across adds, binding-cell ways
+- *(roadmap)* only the work that remains
+
 ## [0.0.12](https://github.com/KarpelesLab/kataan/compare/v0.0.11...v0.0.12) - 2026-12-27
 
 ### Added
