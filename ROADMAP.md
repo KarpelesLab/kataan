@@ -47,7 +47,7 @@ them (`ROADMAP §4.5`); a closed section keeps its number in §1.
 > 4. Node figures for `bench/js2` / `js3`, and fresh steady-state runs of
 >    `js` / `js4` (§5).
 > 5. §4.2: `.wasm` ESM imports, import maps, `NODE_PATH`.
-> 6. §4.6: a permission model.
+> 6. §4.6: JSX / `.tsx` on load.
 
 ---
 
@@ -385,7 +385,9 @@ as Node does without `--permission` (§4.6).
   `SHARE_ENV`, `getHeapSnapshot` or `performance`. `resourceLimits` is not
   enforced, because the engine has no heap cap to trip
   `ERR_WORKER_OUT_OF_MEMORY` with. Code may run briefly after a worker's
-  `process.exit()`, until the next interrupt check.
+  `process.exit()`, until the next interrupt check. A worker's `'error'`
+  event loses `code` and the other own fields, because the error crosses by
+  structured clone.
 - **`zlib`:** its work runs on the loop thread (the async forms deliver on a
   later turn, not from a pool). Brotli honours only `quality`, compresses
   qualities 9–11 as 8 (`compcol`'s optimal parser is pathologically slow on
@@ -448,8 +450,20 @@ groups (`src/host/lazy.rs`). The CLI also has a REPL, `compile`, a code cache,
 `strip`, `node:test` with `kataan test`, V8-format stack traces with
 `--enable-source-maps`, and Node's uncaught-error and syntax-error reports.
 
-- **A permission model** (Node's `--permission`, Deno's `--allow-*`), and
-  **JSX / `.tsx`**.
+- **JSX / `.tsx`.**
+- **The permission model** (`--permission`, `src/host/permission.rs`):
+  - A refused ES import has Node's message but no `code` / `permission` /
+    `resource`, because module-host errors are plain text (`nbexec/module.rs`).
+  - `package.json` reads during resolution are not checked; Node 22 refuses
+    `require('pkg')` without read access.
+  - `require('x.node')` gives `ERR_DLOPEN_FAILED`, not `ERR_DLOPEN_DISABLED`.
+  - `os` and `dns` read `/proc` and `/etc` through `fs`, so they fall back to
+    placeholder values unless granted.
+  - `process.execArgv` lists only the permission flags.
+  - `kataan test` and `kataan wasm` do not take the flags.
+  - Untested on Windows.
+  - A worker stays restricted even with `execArgv: []`, by choice; Node lets
+    it out.
 - **TypeScript:** no legacy `experimentalDecorators` / `emitDecoratorMetadata`;
   a few `tsc` ASI edge cases where erasure lets the next line continue an
   expression; columns shift on lines rewritten for enums, namespaces and
