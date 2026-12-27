@@ -1,0 +1,11 @@
+env body
+wasm log 7
+main body
+wasm log 42
+103 undefined
+true 65536 true 42
+[ 'add', 'answer', 'mem', 'not an identifier', 'report' ] true [object Module]
+10 undefined
+9
+./badlink.wasm LinkError true false
+./bad.wasm CompileError false true

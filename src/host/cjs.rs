@@ -64,7 +64,7 @@ var loadingCjs = [];
 var builtins = create(null);
 // `URL.createObjectURL`'s registry.
 var blobURLs = new g.Map();
-var gPath = g.path, gUtil = g.util;
+var gPath = g.path, gUtil = g.util, WA = g.WebAssembly;
 var mainModule;
 
 function codeError(msg, code, Ctor) {
@@ -689,7 +689,12 @@ h.api = {
     });
   },
   builtin: builtin,
-  createRequire: createRequire
+  createRequire: createRequire,
+  // A `.wasm` module's facade: `bytes` compiled and instantiated with
+  // `imports`, its exports.
+  wasm: function (bytes, imports) {
+    return new WA.Instance(new WA.Module(bytes), imports).exports;
+  }
 };
 
 // The global object's shape as Node's.
@@ -1205,6 +1210,50 @@ impl NodeModuleHost {
     }
 }
 
+/// The facade module of the WebAssembly module at `path`, as Node's
+/// `--experimental-wasm-modules` has it (on by default here): each module
+/// name its imports name is imported as a specifier (relative to `path`),
+/// its namespace object being that import object member; the module is
+/// instantiated when the facade evaluates, and every export is a named
+/// export (functions, memories, tables and globals as the JS API gives them).
+/// A module that does not decode gets a facade that compiles it, to throw the
+/// `CompileError`.
+fn wasm_facade(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| alloc::format!("cannot load module {}: {e}", path.display()))?;
+    let mut src = alloc::format!(
+        "import __kataan_bytes from {} with {{ type: \"bytes\" }};\n",
+        js_string(&path.to_string_lossy())
+    );
+    let Ok(module) = crate::wasm_rt::Module::decode(&bytes) else {
+        src.push_str("__kataan_cjs.wasm(__kataan_bytes, {});\n");
+        return Ok(src);
+    };
+    let mut names: Vec<&str> = Vec::new();
+    for imp in module.imports() {
+        if !names.contains(&imp.module.as_str()) {
+            names.push(&imp.module);
+        }
+    }
+    let mut imports = String::from("{");
+    for (i, name) in names.iter().enumerate() {
+        let lit = js_string(name);
+        src.push_str(&alloc::format!("import * as __kataan_i{i} from {lit};\n"));
+        imports.push_str(&alloc::format!(" {lit}: __kataan_i{i},"));
+    }
+    imports.push_str(" }");
+    src.push_str(&alloc::format!(
+        "const __kataan_x = __kataan_cjs.wasm(__kataan_bytes, {imports});\n"
+    ));
+    for (i, e) in module.exports().iter().enumerate() {
+        src.push_str(&alloc::format!(
+            "const __kataan_e{i} = __kataan_x[{lit}];\nexport {{ __kataan_e{i} as {lit} }};\n",
+            lit = js_string(&e.name)
+        ));
+    }
+    Ok(src)
+}
+
 /// A facade module: `head` binds `__kataan_m`, which becomes `default`, and
 /// each of `names` is exported as a snapshot of that property.
 fn facade(mut head: String, names: &[String]) -> String {
@@ -1301,6 +1350,7 @@ impl ModuleHost for NodeModuleHost {
             Format::Addon => Err(alloc::format!(
                 "cannot load native addon {key}: native addons are not supported"
             )),
+            Format::Wasm => wasm_facade(path),
         }
     }
 

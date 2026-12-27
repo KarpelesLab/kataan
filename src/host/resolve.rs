@@ -18,9 +18,10 @@
 //!   subpaths.
 //!
 //! The format of a file follows its extension (`.mjs` / `.mts` ESM, `.cjs` /
-//! `.cts` CommonJS, `.json`, `.node` addon); a `.js` / `.ts` (or other) file
-//! follows the `type` of the nearest `package.json`, and with no `type` its
-//! syntax decides (module syntax ⇒ ESM, as Node's syntax detection does).
+//! `.cts` CommonJS, `.json`, `.node` addon, `.wasm` WebAssembly); a `.js` /
+//! `.ts` (or other) file follows the `type` of the nearest `package.json`,
+//! and with no `type` its syntax decides (module syntax ⇒ ESM, as Node's
+//! syntax detection does).
 //!
 //! TypeScript files (ROADMAP §4.6) take part like JavaScript ones: probing
 //! also tries `.ts` / `.mts` / `.cts` (and `index.ts`), and a missing
@@ -320,6 +321,8 @@ pub enum Format {
     Json,
     /// A native addon (`.node`) — not loadable by this pure-Rust runtime.
     Addon,
+    /// A WebAssembly module (`.wasm`), which an `import` instantiates.
+    Wasm,
 }
 
 impl Format {
@@ -331,6 +334,7 @@ impl Format {
             Format::Module => "module",
             Format::Json => "json",
             Format::Addon => "addon",
+            Format::Wasm => "wasm",
         }
     }
 }
@@ -591,6 +595,7 @@ impl Resolver {
             "cjs" | "cts" => Format::CommonJs,
             "json" => Format::Json,
             "node" => Format::Addon,
+            "wasm" => Format::Wasm,
             _ => {
                 let scope = path.parent().and_then(|d| self.nearest_package(d));
                 match scope.as_ref().and_then(|p| p.ty.as_deref()) {

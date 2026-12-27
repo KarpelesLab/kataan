@@ -630,3 +630,14 @@ fn require_esm_cycles() {
     assert_eq!(stdout, expected("esmreq/cycle.mjs"), "stderr: {stderr}");
     assert_eq!(code, Some(0));
 }
+
+/// `.wasm` ES-module imports (Node's `--experimental-wasm-modules`, on by
+/// default here): imports resolved as module specifiers (an ES module, a
+/// CommonJS module, another `.wasm`), the start function run at
+/// evaluation, every export a named one; link and compile errors.
+#[test]
+fn wasm_esm_imports() {
+    let (stdout, stderr, code) = run_code("wasm/main.mjs");
+    assert_eq!(stdout, expected("wasm/main.mjs"), "stderr: {stderr}");
+    assert_eq!(code, Some(0));
+}
