@@ -307,7 +307,7 @@ pub(crate) fn proto_epoch_switch(realm: u32, owner: u64) {
 /// The address of [`PROTO_EPOCH`]'s value, which compiled code reads with a
 /// plain load (an `AtomicU64` has `u64`'s layout).
 #[must_use]
-#[cfg_attr(not(jit_native), allow(dead_code))]
+#[cfg_attr(not(all(feature = "jit", jit_native)), allow(dead_code))]
 pub(crate) fn proto_epoch_addr() -> usize {
     PROTO_EPOCH.addr()
 }
@@ -503,7 +503,12 @@ struct ObjectExtra {
     rare: Option<Box<Rare>>,
 }
 
+// 80 bytes where a pointer is 8; on a 32-bit target (the wasm32 browser
+// build) `class_tag` and the `rare` pointer share one 8-byte word: 72.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<ObjectExtra>() == 80);
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = assert!(core::mem::size_of::<ObjectExtra>() == 72);
 
 impl core::ops::Deref for ObjectExtra {
     type Target = Rare;
