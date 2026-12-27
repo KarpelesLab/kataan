@@ -693,20 +693,6 @@ struct GProof {
     slot: u32,
 }
 
-/// A **run-proved property site** of a speculative region
-/// ([`plan_site_proofs`]): the property read or in-place write at `site`,
-/// once its receiver checks have passed in a run of the fast version, finds
-/// the same object of the same layout (and, for a write, flags) for the rest
-/// of that run.
-#[derive(Clone, Copy, Debug)]
-struct PProof {
-    site: usize,
-    /// Its native frame slot ([`NumGen::pproof_disp`]): the receiver's heap
-    /// slot address the site's checks passed on in this run of the fast
-    /// version, or `0`.
-    slot: u32,
-}
-
 /// A **run-proved op** of a speculative region ([`plan_op_proofs`]): the
 /// `Op::SuperCtor` / `Op::InitFields` at `op`, once its site's identity memo
 /// has hit on an operand value in a run of the fast version, hits again on
@@ -799,8 +785,6 @@ struct Region {
     gcarry: Vec<(alloc::string::String, u16, usize)>,
     /// The run-proved guards ([`plan_run_proofs`]).
     gproof: Vec<GProof>,
-    /// The run-proved property sites ([`plan_site_proofs`]).
-    pproof: Vec<PProof>,
     /// The run-proved ops ([`plan_op_proofs`]).
     iproof: Vec<IProof>,
     /// The run-proved answers ([`plan_answer_proofs`]).
@@ -1400,8 +1384,6 @@ pub(super) struct NumGen {
     /// The run-proved guards' slots ([`GProof::slot`]), after the int
     /// GPRs' save slots.
     n_gproof: usize,
-    /// The run-proved property sites' slots ([`PProof::slot`]), after those.
-    n_pproof: usize,
     /// The run-proved ops' slots ([`IProof::slot`]), after those.
     n_iproof: usize,
     /// The run-proved answers' slots ([`AProof::slot`]), after those.
@@ -2241,31 +2223,6 @@ impl NumGen {
                 Vec::new()
             };
         }
-        // The run-proved property sites ([`plan_site_proofs`]) of the same
-        // versions, each with its slot.
-        let mut n_pproof = 0usize;
-        for r in &mut regions {
-            let keep = r.spec.is_some() && r.arms.iter().all(|a| r.cold.contains(a));
-            if pproof_log() {
-                std::eprintln!(
-                    "[pproof] region {}..={}: spec {} keep {keep} sites {}",
-                    r.head,
-                    r.end,
-                    r.spec.is_some(),
-                    r.pproof.len()
-                );
-            }
-            if !keep {
-                r.pproof.clear();
-            }
-            for g in &mut r.pproof {
-                g.slot = n_pproof as u32;
-                n_pproof += 1;
-                if pproof_log() {
-                    std::eprintln!("[pproof] site {}", g.site);
-                }
-            }
-        }
         // The run-proved ops ([`plan_op_proofs`]) of the same
         // versions, each with its slot.
         let mut n_iproof = 0usize;
@@ -2569,7 +2526,6 @@ impl NumGen {
             inner_entries: Vec::new(),
             n_view_slots,
             n_gproof,
-            n_pproof,
             n_iproof,
             n_aproof,
             forin_zero: Vec::new(),
@@ -2749,7 +2705,6 @@ impl NumGen {
             + self.n_view_slots
             + self.int_save_slots()
             + self.n_gproof
-            + self.n_pproof
             + self.n_iproof
             + self.n_aproof
             + self.icur.len()
@@ -2764,16 +2719,10 @@ impl NumGen {
         )
     }
 
-    /// The frame slot of run-proved property site `k` ([`PProof::slot`]),
-    /// after the run-proved guards'.
-    fn pproof_disp(&self, k: u32) -> i32 {
-        self.gproof_disp(self.n_gproof as u32 + k)
-    }
-
     /// The frame slot of run-proved op `k` ([`IProof::slot`]),
-    /// after the run-proved property sites'.
+    /// after the run-proved guards'.
     fn iproof_disp(&self, k: u32) -> i32 {
-        self.pproof_disp(self.n_pproof as u32 + k)
+        self.gproof_disp(self.n_gproof as u32 + k)
     }
 
     /// The frame slot of run-proved answer `k` ([`AProof::slot`]), after
@@ -2832,22 +2781,6 @@ impl NumGen {
         Some(self.iproof_disp(g.slot))
     }
 
-    /// For the property read or write at `pc` in a speculative region's fast
-    /// version (either one): its run proof's frame slot, when it is a
-    /// run-proved site ([`plan_site_proofs`]). The slot holds the receiver's
-    /// heap slot address once the site's receiver checks have passed since
-    /// the fast version was entered, or `0`: while it holds one, the site
-    /// needs no receiver check.
-    pub(crate) fn site_run_proof(&self, pc: usize) -> Option<i32> {
-        let ri = self.region_at(pc)?;
-        let r = &self.regions[ri];
-        if r.spec.is_none() || (self.imode.is_some() && !self.spec_int_mode()) {
-            return None;
-        }
-        let g = r.pproof.iter().find(|g| g.site == pc)?;
-        Some(self.pproof_disp(g.slot))
-    }
-
     /// For a compiled `for-in`'s key read or liveness check at `pc`
     /// (`super::forin`), whose loop's `EnumKeys` is at `enum_pc`: whether it
     /// is emitted with the loop's **run proofs** — the fast version of a
@@ -2879,14 +2812,6 @@ impl NumGen {
     /// at every entry into its region's fast version.
     pub(crate) fn set_forin_zero(&mut self, z: Vec<(usize, [i32; 2])>) {
         self.forin_zero = z;
-    }
-
-    /// Whether the property site at `pc` is a planned run-proved site
-    /// ([`plan_site_proofs`]), whichever version is being emitted.
-    pub(crate) fn site_proof_planned(&self, pc: usize) -> bool {
-        self.region_of.get(pc).is_some_and(|&r| {
-            r != u32::MAX && self.regions[r as usize].pproof.iter().any(|g| g.site == pc)
-        })
     }
 
     /// For the inline guard at `pc` in a speculative region's fast version
@@ -4365,10 +4290,6 @@ impl NumGen {
         // (No run-proved guard has hit in this run of it yet.)
         for g in &self.regions[ri].gproof {
             a.mov_frame_zero(self.gproof_disp(g.slot));
-        }
-        // (Nor has any run-proved property site passed its checks.)
-        for g in &self.regions[ri].pproof {
-            a.mov_frame_zero(self.pproof_disp(g.slot));
         }
         // (Nor has any run-proved op passed its checks.)
         for g in &self.regions[ri].iproof {
@@ -9261,11 +9182,6 @@ fn plan_regions_sa(
         } else {
             Vec::new()
         };
-        let pproof: Vec<PProof> = if generic && loops.is_empty() && pproof_enabled() {
-            plan_site_proofs(ops, bytecode, (head, end), &arms, &carried_r)
-        } else {
-            Vec::new()
-        };
         let iproof: Vec<IProof> = if generic && loops.is_empty() && iproof_enabled() {
             plan_op_proofs(ops, bytecode, (head, end), &arms)
         } else {
@@ -9572,7 +9488,6 @@ fn plan_regions_sa(
             cold: Vec::new(),
             gcarry,
             gproof,
-            pproof,
             iproof,
             aproof,
             roc_entry: Vec::new(),
@@ -10198,110 +10113,6 @@ fn plan_answer_proofs(
         }
         out.push(AProof {
             op: s,
-            slot: u32::MAX,
-        });
-    }
-    out
-}
-
-/// Whether run-proved property sites ([`plan_site_proofs`]) are planned:
-/// unless `KATAAN_JIT_PPROOF=0`. Read once per process.
-fn pproof_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_PPROOF").is_none_or(|v| v != "0"))
-}
-
-/// Whether `KATAAN_JIT_PPROOF=log`: report each run-proved site kept.
-fn pproof_log() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_PPROOF").is_some_and(|v| v == "log"))
-}
-
-/// A loop's **run-proved property sites**. A property read or in-place
-/// write with a compiled-in layout checks its receiver every iteration:
-/// the receiver's bits against its receiver-cache way's, the way's heap
-/// slot, the object's shape word, and, for a write, its flags byte. In a
-/// speculative version's fast version no Rust code runs, so an object's
-/// flags and its kind hold from one iteration to the next, and its shape
-/// changes only by an inline add — which there leaves the fast version, but
-/// for the adds to an object the iteration has just allocated
-/// (`recv_cache::fresh_adds`, an object literal's `InitProp`s). So once a
-/// site whose receiver is the same object in every iteration of a run has
-/// passed its checks, the checks pass again for the rest of the run, on
-/// the same heap slot: the site's later runs, until the fast version is
-/// entered again (which empties its slot), take that slot's address from
-/// the frame.
-///
-/// A candidate: a `GetProp` or `SetProp` outside the fallback arms (`arms`)
-/// of a loop whose control runs straight but for the diamonds and exits,
-/// whose ops outside the arms all run no Rust code and change no shape but
-/// a fresh object's ([`shape_safe`]), on a receiver that holds the same
-/// value wherever the site runs ([`invariant_at`]).
-///
-/// `NumGen::new` keeps those of regions that got a speculative version
-/// whose fast version leaves out these very arms; the generic emitter
-/// keeps those whose code fits (a compiled-in layout's in-object slot, a
-/// slow path that leaves the fast version, and no later site of the
-/// iteration relying on the way it would no longer fill).
-fn plan_site_proofs(
-    ops: &[GenericOp],
-    bytecode: &[Op],
-    (head, end): (usize, usize),
-    arms: &[(usize, usize, usize)],
-    carried_r: &dyn Fn(u16) -> bool,
-) -> Vec<PProof> {
-    let mut out = Vec::new();
-    if end >= ops.len() || end >= bytecode.len() || head >= end {
-        return out;
-    }
-    if !straight_body(ops, (head, end), arms) {
-        return out;
-    }
-    let in_arm = |pc: usize| arms.iter().any(|&(_, f, e)| (f..e).contains(&pc));
-    if let Some(q) = (head..=end).find(|&q| !in_arm(q) && !shape_safe(ops, bytecode, q)) {
-        if pproof_log() {
-            std::eprintln!(
-                "[pproof] region {head}..={end}: op {q} {:?} / {:?}",
-                ops[q],
-                bytecode[q]
-            );
-        }
-        return out;
-    }
-    let (mut d, mut u) = (Vec::new(), Vec::new());
-    for s in head..=end {
-        if in_arm(s) {
-            continue;
-        }
-        let (obj, key) = match (&ops[s], &bytecode[s]) {
-            (GenericOp::GetProp { .. }, Op::GetProp { obj, key, .. })
-            | (
-                GenericOp::SetProp { .. },
-                Op::SetProp { obj, key, .. } | Op::SetPropStrict { obj, key, .. },
-            ) => (*obj, key.as_str()),
-            _ => continue,
-        };
-        if key == "__proto__" {
-            continue;
-        }
-        if !invariant_at(
-            bytecode,
-            (head, end),
-            &in_arm,
-            carried_r,
-            obj,
-            s,
-            4,
-            &mut d,
-            &mut u,
-        ) {
-            if pproof_log() {
-                std::eprintln!("[pproof] site {s}: receiver r{obj} varies");
-            }
-            continue;
-        }
-        out.push(PProof {
-            site: s,
             slot: u32::MAX,
         });
     }
