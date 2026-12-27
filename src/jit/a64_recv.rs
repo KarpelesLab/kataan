@@ -29,11 +29,15 @@
 //!
 //! The ways are per family ([`Family`]): a way filled by an object site
 //! proves an ordinary shaped object without the host-exotic flag, one
-//! filled by an element site a `Cell::Array` without side-table state, and
-//! a site only reads the ways of its own family.
+//! filled by an element site a `Cell::Array` without side-table state, one
+//! filled by a binding cell's site (`CellGet`, `CellSet`, or the `NewBox`
+//! that made it) a `Cell::Box`, and a site only reads the ways of its own
+//! family.
 //!
 //! A way whose sites all compile in one layout ([`Plan::prove_shapes`], as
-//! x86-64's `recv_cache::shape_ways`) skips the shape compare too. An
+//! x86-64's `recv_cache::shape_ways`; sites cold when the body was compiled
+//! take no part, and do not fill it) skips the shape compare too; an inline
+//! add empties such a way only when it holds the object added to. An
 //! inlined method call's or accessor's guard that walks its receiver fills
 //! the way of that register for the inlined body's own sites on its `this`
 //! ([`guard_recv`]: a fill-only site, which for a way of a proved layout
@@ -42,7 +46,7 @@
 //! What x86-64's has on top (not here): ways that survive a call when the
 //! arena did not move (`recv_cache::survivors`), the stride prediction of a
 //! walk register (`recv_cache::walk_regs`), the speculative loops' `known`
-//! sites, and the ways of binding cells and truthiness tests.
+//! sites, and the ways of truthiness tests.
 
 use super::a64::{A64Assembler, Cond, FP};
 use crate::nbvm::{Op, Reg};
@@ -65,6 +69,15 @@ fn loop_carry_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64RECVLOOP").is_none_or(|v| v != "0"))
 }
 
+/// Whether a property site that compiles in no layout leaves its way's
+/// proof of one standing, filling it no more ([`Plan::prove_shapes`];
+/// `KATAAN_JIT_A64UNBAKED=0` makes such a site's way prove no layout; read
+/// once per process).
+fn unbaked_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64UNBAKED").is_none_or(|v| v != "0"))
+}
+
 /// At most this many ways per body (each one store after every call).
 pub(super) const MAX_WAYS: usize = 8;
 
@@ -77,6 +90,10 @@ pub(super) enum Family {
     /// A `Cell::Array` without side-table state (an element site: `GetKey`,
     /// `SetKey`, `ArrayLen`).
     Arr,
+    /// A `Cell::Box`, a captured variable's binding cell (`CellGet`,
+    /// `CellSet`; `NewBox` fills the way of the box it makes). A cell's
+    /// kind changes only in Rust code, as an object's family does.
+    Cell,
 }
 
 /// How one site uses the cache.
@@ -120,10 +137,15 @@ impl Plan {
     /// - an object's shape changes only in Rust code (behind a call, which
     ///   empties every way) or in an inline add (`a64_obj`'s commit, after
     ///   which the emitter empties every such way: the add may be to an
-    ///   object such a way holds, `A64Assembler::clear_after_adds`).
+    ///   object such a way holds, `A64Assembler::clear_after_adds`, which
+    ///   compares the way's slot word with the object's).
     ///
     /// So a hit on it, at a site compiling in that layout, needs no shape
-    /// compare. Returns the ways' key words (`fp`-relative).
+    /// compare. A property site that compiles in no layout (one cold when
+    /// the body was compiled: the reads after a loop, a guard's fallback)
+    /// takes no part: it may still check the way (a hit's object is of the
+    /// way's layout, which its own cache then compares), but it does not
+    /// fill it. Returns the ways' key words (`fp`-relative).
     pub(super) fn prove_shapes(
         &mut self,
         ops: &[Op],
@@ -131,6 +153,8 @@ impl Plan {
     ) -> Vec<i64> {
         // Per key: `None` no site yet, `Some(None)` mixed, `Some(Some(s))`.
         let mut per: Vec<(i64, Option<Option<u64>>)> = Vec::new();
+        // (The property sites of no layout: they fill no proved way.)
+        let mut unbaked = Vec::new();
         for (pc, site) in self.sites.iter().enumerate() {
             let Some(s) = site else { continue };
             // (A guard fills its way only with an object of the way's
@@ -139,7 +163,14 @@ impl Plan {
                 continue;
             }
             let b = match ops.get(pc).and_then(site_recv) {
-                Some((_, Family::Obj)) => baked(pc),
+                Some((_, Family::Obj)) => match baked(pc) {
+                    Some(b) => Some(b),
+                    None if unbaked_enabled() => {
+                        unbaked.push(pc);
+                        continue;
+                    }
+                    None => None,
+                },
                 _ => None,
             };
             let at = match per.iter().position(|e| e.0 == s.key) {
@@ -162,6 +193,13 @@ impl Plan {
                 .and_then(|e| e.1)
                 .flatten();
         }
+        for pc in unbaked {
+            if let Some(s) = self.sites.get_mut(pc).and_then(Option::as_mut)
+                && s.shape.is_some()
+            {
+                s.fill = false;
+            }
+        }
         per.iter()
             .filter(|e| matches!(e.1, Some(Some(_))))
             .map(|e| e.0)
@@ -181,7 +219,27 @@ fn site_recv(op: &Op) -> Option<(Reg, Family)> {
             Some((obj, Family::Arr))
         }
         Op::ArrayLen { arr, .. } => Some((arr, Family::Arr)),
+        Op::CellGet { cell, .. } | Op::CellSet { cell, .. } if cell_ways_enabled() => {
+            Some((cell, Family::Cell))
+        }
         _ => None,
+    }
+}
+
+/// Whether binding cells have ways ([`Family::Cell`];
+/// `KATAAN_JIT_A64CELLWAY=0` turns them off; read once per process).
+pub(super) fn cell_ways_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_A64CELLWAY").is_none_or(|v| v != "0"))
+}
+
+/// A fill-only site of a family besides its walking sites: an inlined
+/// call's guard that walks its receiver ([`guard_recv`], [`Family::Obj`])
+/// and a `NewBox`, whose box is in hand once made ([`Family::Cell`]).
+fn fill_recv(ops: &[Op], pc: usize) -> Option<(Reg, Family)> {
+    match ops.get(pc)? {
+        Op::NewBox { dst } if cell_ways_enabled() => Some((*dst, Family::Cell)),
+        _ => Some((guard_recv(ops, pc)?, Family::Obj)),
     }
 }
 
@@ -387,15 +445,18 @@ pub(super) fn plan(ops: &[Op], entries: &[usize], base: i64) -> Plan {
                 }
                 None => known.push((rf, Some(pc))),
             }
-        } else if let Some(r) = guard_recv(ops, pc)
-            && !known.iter().any(|k| k.0 == (r, Family::Obj))
-        {
-            known.push(((r, Family::Obj), Some(pc)));
         }
         if calm_at(ops, pc) {
             known.retain(|&((r, _), _)| !writes(op, r));
         } else {
             known.clear();
+        }
+        // (A fill-only site's receiver, after what it writes: a `NewBox`'s
+        // register holds its new box.)
+        if let Some(rf) = fill_recv(ops, pc)
+            && !known.iter().any(|k| k.0 == rf)
+        {
+            known.push((rf, Some(pc)));
         }
     }
     // The receivers some site checks, the most checked first.
@@ -414,7 +475,7 @@ pub(super) fn plan(ops: &[Op], entries: &[usize], base: i64) -> Plan {
         .iter()
         .enumerate()
         .map(|(pc, op)| {
-            let rf = site_recv(op).or_else(|| Some((guard_recv(ops, pc)?, Family::Obj)))?;
+            let rf = site_recv(op).or_else(|| fill_recv(ops, pc))?;
             let way = counts.iter().position(|(x, _)| *x == rf)?;
             Some(Site {
                 key: base + 16 * way as i64,
@@ -564,5 +625,42 @@ mod tests {
         let p = plan(&ops, &[], 64);
         // (Its first site checks the way the last iteration filled.)
         assert!(p.site(0).is_some_and(|s| s.check));
+    }
+
+    #[test]
+    fn a_new_box_fills_the_way_its_cell_sites_check() {
+        let ops = [
+            Op::NewBox { dst: 0 },
+            Op::LoadConst {
+                dst: 1,
+                value: NanBox::number(1.0),
+            },
+            Op::CellSet { cell: 0, src: 1 },
+            Op::CellGet { dst: 2, cell: 0 },
+            Op::Return { src: 2 },
+        ];
+        let p = plan(&ops, &[], 64);
+        assert!(p.site(0).is_some_and(|s| s.fill && !s.check));
+        assert!(p.site(2).is_some_and(|s| s.check));
+        assert!(p.site(3).is_some_and(|s| s.check));
+    }
+
+    #[test]
+    fn an_unbaked_site_keeps_a_ways_layout_but_fills_none() {
+        let ops = [
+            get(1, 0, "x"),
+            get(2, 0, "y"),
+            get(3, 0, "z"),
+            Op::Return { src: 3 },
+        ];
+        let mut p = plan(&ops, &[], 64);
+        // (Sites 0 and 1 compile in one layout; site 2 none.)
+        let ways = p.prove_shapes(&ops, &|pc| (pc < 2).then_some(0x1000));
+        assert_eq!(ways, [64]);
+        assert!(p.site(1).is_some_and(|s| s.shape == Some(0x1000) && s.fill));
+        assert!(
+            p.site(2)
+                .is_some_and(|s| s.shape == Some(0x1000) && s.check && !s.fill)
+        );
     }
 }

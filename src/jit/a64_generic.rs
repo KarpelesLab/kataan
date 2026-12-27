@@ -4919,6 +4919,12 @@ pub(crate) fn compile_with(
                 a.orr(0, 0, 2);
                 a.add_shifted(0, 0, 10, Shift::Lsl, 32);
                 a.str(0, REGS, slot(dst));
+                // (The box in hand: its way, for the `CellSet`s after.)
+                if let Some(w) = rc.site(pc).filter(|w| w.fill) {
+                    a.mvn(11, 0);
+                    a.str(11, FP, w.key);
+                    a.str(14, FP, w.key + 8);
+                }
                 a.b(done);
                 a.bind(slow);
                 exec_op(&mut a, pc);
@@ -4934,12 +4940,42 @@ pub(crate) fn compile_with(
                 let done = a.new_label();
                 let not_box = a.new_label();
                 a.ldr(9, REGS, slot(cell));
+                // (A box its way holds: no walk, and the barrier's only
+                // when the value is a handle, `a64_recv::Family::Cell`.)
+                if let Some(w) = rc.site(pc).filter(|w| w.check) {
+                    let walked = a.new_label();
+                    let put = a.new_label();
+                    a.ldr(10, FP, w.key);
+                    a.mvn(11, 9);
+                    a.cmp(10, 11);
+                    a.b_cond(Cond::Ne, walked);
+                    a.ldr(14, FP, w.key + 8);
+                    a.ldr(8, REGS, slot(src));
+                    a.mov_imm(10, NanBox::handle(0).to_bits());
+                    a.cmp(8, 10);
+                    a.b_cond(Cond::Lo, put);
+                    a.ldr(11, CTX, i64::from(l.realm));
+                    a.ldr(12, 11, i64::from(l.heap_ptr));
+                    a.ldr(13, 11, i64::from(l.heap_len));
+                    super::a64_coll::barrier(&mut a, l, (8, 14), miss);
+                    a.bind(put);
+                    a.str(8, 14, i64::from(l.off_box_val));
+                    a.b(done);
+                    a.bind(walked);
+                }
                 walk(&mut a, miss);
                 a.ldr(8, REGS, slot(src));
                 super::a64_coll::barrier(&mut a, l, (8, 14), miss);
                 a.ldrb(10, 14, i64::from(l.off_cell_tag));
                 a.cmp_imm(10, i64::from(l.box_disc));
                 a.b_cond(Cond::Ne, not_box);
+                if let Some(w) = rc.site(pc).filter(|w| w.fill) {
+                    // (`x9` the barrier's.)
+                    a.ldr(11, REGS, slot(cell));
+                    a.mvn(11, 11);
+                    a.str(11, FP, w.key);
+                    a.str(14, FP, w.key + 8);
+                }
                 a.str(8, 14, i64::from(l.off_box_val));
                 a.b(done);
                 a.bind(not_box);
@@ -4963,10 +4999,13 @@ pub(crate) fn compile_with(
                 let not_box = a.new_label();
                 let got = a.new_label();
                 a.ldr(9, REGS, slot(cell));
-                walk(&mut a, miss);
-                a.ldrb(10, 14, i64::from(l.off_cell_tag));
-                a.cmp_imm(10, i64::from(l.box_disc));
-                a.b_cond(Cond::Ne, not_box);
+                // (Through the box's way: `a64_recv::Family::Cell`.)
+                super::a64_recv::emit(&mut a, rc.site(pc), &mut |a: &mut A64Assembler| {
+                    walk(a, miss);
+                    a.ldrb(10, 14, i64::from(l.off_cell_tag));
+                    a.cmp_imm(10, i64::from(l.box_disc));
+                    a.b_cond(Cond::Ne, not_box);
+                });
                 a.ldr(0, 14, i64::from(l.off_box_val));
                 a.b(got);
                 a.bind(not_box);

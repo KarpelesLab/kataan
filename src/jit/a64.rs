@@ -207,9 +207,10 @@ impl A64Assembler {
     }
 
     /// From now on, [`emit_add_clears`](Self::emit_add_clears) empties the
-    /// frame word at `[fp + disp]` (too): a word naming an object of a
-    /// known layout, which an inline add (of that object, maybe) changes;
-    /// `None` stops emptying any.
+    /// receiver-cache way whose key word is at `[fp + disp]` (too): a way
+    /// naming an object of a known layout (its heap slot's address in the
+    /// next word), which an inline add of that object changes; `None` stops
+    /// emptying any.
     pub(crate) fn clear_after_adds(&mut self, disp: Option<i64>) {
         match disp {
             Some(d) => self.clear_after_add.push(d),
@@ -217,12 +218,20 @@ impl A64Assembler {
         }
     }
 
-    /// `str xzr, [fp, #disp]` for each word of
-    /// [`clear_after_adds`](Self::clear_after_adds): emitted by every
-    /// inline property add once it changed an object's shape.
-    pub(crate) fn emit_add_clears(&mut self) {
+    /// For each way of [`clear_after_adds`](Self::clear_after_adds) whose
+    /// slot word is `slot` (the heap slot address of the object an inline
+    /// property add just changed the shape of), `str xzr` to its key:
+    /// emitted by every such add. A way naming another object still names
+    /// an object of its layout (an add changes only its own object's
+    /// shape). Clobbers `scratch`.
+    pub(crate) fn emit_add_clears(&mut self, slot: u8, scratch: u8) {
         for d in self.clear_after_add.clone() {
+            let kept = self.new_label();
+            self.ldr(scratch, FP, d + 8);
+            self.cmp(scratch, slot);
+            self.b_cond(Cond::Ne, kept);
             self.str(ZR, FP, d);
+            self.bind(kept);
         }
     }
 

@@ -33,8 +33,10 @@
 //! inlined into themselves (`inlcalls.cjs`), polymorphic method sites
 //! whose ways remember their classes' methods (`polymemo.cjs`), a
 //! constructor's run of writes to its fresh `this`, made at once
-//! (`runs.cjs`), and writes of values of every kind through sites compiled
-//! in with a layout (`stores.cjs`). Every fixture runs interpreted
+//! (`runs.cjs`), writes of values of every kind through sites compiled in
+//! with a layout (`stores.cjs`), ways of such a layout kept across adds to
+//! other objects (`addways.cjs`) and captured variables through their
+//! binding cells (`cells.cjs`). Every fixture runs interpreted
 //! (`KATAAN_JIT=0`), with the default tiering, and with every function
 //! compiled on its first call (`KATAAN_JIT=eager`), which must all print
 //! Node's output.
@@ -250,6 +252,19 @@ fn fresh_add_runs_match_node() {
 #[test]
 fn compiled_in_stores_match_node() {
     check("stores.cjs");
+}
+
+/// Ways of a compiled-in layout kept across adds to other objects
+/// (`addways.cjs`).
+#[test]
+fn ways_across_adds_match_node() {
+    check("addways.cjs");
+}
+
+/// Captured variables through their binding cells' ways (`cells.cjs`).
+#[test]
+fn binding_cells_match_node() {
+    check("cells.cjs");
 }
 
 /// A recursive function compiled before its calls of itself had a callee
