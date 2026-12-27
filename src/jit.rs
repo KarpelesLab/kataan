@@ -117,8 +117,6 @@ mod iter_reuse;
 #[cfg(all(feature = "alloc", jit_native))]
 mod key_probe;
 #[cfg(all(feature = "alloc", jit_native))]
-mod key_reuse;
-#[cfg(all(feature = "alloc", jit_native))]
 pub(crate) mod legacy_hl;
 #[cfg(test)]
 mod numeric_diff_tests;
@@ -11771,25 +11769,14 @@ impl JitFunction {
                 .ok()
                 .map(|k| (gi_base - 16 * k as i32 - 8, gi_base - 16 * k as i32 - 16))
         };
-        // The String-key read memos (`key_reuse`): per key register that
-        // several element reads use, the key's bits (a key, emptied as the
-        // receiver cache's are), the layout word and the slot the last
-        // probe found for it.
-        let km_plan = key_reuse::plan(ops, |pc, r| num.is_number_at(pc, r));
-        let n_km = km_plan.count;
-        let km_base = gi_base - 16 * n_gi as i32;
-        let km_memo = |k: usize| key_reuse::Memo {
-            key: km_base - 8 * k as i32 - 8,
-            shape: km_base - 8 * n_km as i32 - 16 * k as i32 - 8,
-            slot: km_base - 8 * n_km as i32 - 16 * k as i32 - 16,
-        };
+        let gd_base = gi_base - 16 * n_gi as i32;
         // The global binding cache's direct-read base (`global_persist::
         // direct_enabled`): the persisted slots are read in the body's
         // array through this word once it points there. (Only for a body
         // with several: each read then costs a load more, and the entry's
         // copies it saves are few for a body with one or two.)
         let gd = global_persist::direct_enabled() && gc_reads.len() >= global_persist::DIRECT_MIN;
-        let gd_slot = km_base - 24 * n_km as i32 - 8;
+        let gd_slot = gd_base - 8;
         // The inline `a.push(x)` / `a.pop()` / `a.shift()` sites' **proof**
         // slots (`KATAAN_JIT_APPROOF`), under the global binding cache's
         // direct-read base: per site, a key (emptied by the prologue and
@@ -11815,7 +11802,7 @@ impl JitFunction {
             })
             .collect();
         let n_ap = ap_sites.len();
-        let ap_base = km_base - 24 * n_km as i32 - 8 * i32::from(gd);
+        let ap_base = gd_base - 8 * i32::from(gd);
         let ap_slot = |pc: usize| {
             ap_sites
                 .iter()
@@ -12044,7 +12031,6 @@ impl JitFunction {
                 + n_wp
                 + 3 * n_cm
                 + 2 * n_gi
-                + 3 * n_km
                 + usize::from(gd)
                 + n_ap) as u32
                 * 8)
@@ -12397,7 +12383,6 @@ impl JitFunction {
                 .chain((0..n_gm).map(|k| gm_proof(k).0))
                 .chain((0..n_wp).map(wp_proof))
                 .chain(cm.map(|m| m.recv))
-                .chain((0..n_km).map(|k| km_memo(k).key))
                 .chain(ap_sites.iter().filter_map(|&pc| ap_slot(pc)))
                 .collect(),
         );
@@ -19533,27 +19518,13 @@ impl JitFunction {
                         let other = a.new_label();
                         let spill = a.new_label();
                         let (text, slot, absent) = (a.new_label(), a.new_label(), a.new_label());
-                        // The slot an earlier read of this key register
-                        // found on this layout (`key_reuse`), else the
-                        // probe, whose answer is then noted.
-                        // (A Number key goes on at once, before either.)
-                        let km = km_plan.at[op_idx].map(km_memo);
                         // A receiver with accessors (`KATAAN_JIT_GETKEY`):
                         // the text memo's answer once none is of the key's
-                        // name (`tp_probe_acc`; not noted for `key_reuse`,
-                        // whose hit takes receivers without accessors only).
+                        // name (`tp_probe_acc`).
                         let acc = getkey_inline.then(|| a.new_label());
                         a.load_rax(disp(index));
                         a.p_cmp_handle_floor(call_seq::r::RAX);
                         a.g_jcc(call_seq::cc::B, other);
-                        if let Some(m) = km {
-                            let probe = a.new_label();
-                            a.km_key(m, probe);
-                            walk_to_slot!(obj, probe);
-                            a.p_object_not_exotic(&layout, probe);
-                            a.km_hit(&layout, m, probe, slot);
-                            a.bind(probe);
-                        }
                         walk_to_slot!(obj, other);
                         a.p_object_not_exotic(&layout, other);
                         let cl = &helpers.call_layout;
@@ -19566,9 +19537,6 @@ impl JitFunction {
                         a.kp_slot(&layout, &key_probe, cl.realm, disp(index), text);
                         let found = a.new_label();
                         a.bind(found);
-                        if let Some(m) = km {
-                            a.km_fill(&layout, m, disp(index));
-                        }
                         a.bind(slot);
                         a.p_obj_slot_load_inline(&layout, other, spill);
                         a.jmp(got_any);
