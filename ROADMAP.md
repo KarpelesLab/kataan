@@ -46,8 +46,7 @@ them (`ROADMAP §4.5`); a closed section keeps its number in §1.
 > 3. x86-64 against node on calls, method loops and derived construction (§5.1).
 > 4. Node figures for `bench/js2` / `js3`, and fresh steady-state runs of
 >    `js` / `js4` (§5).
-> 5. §4.2: `.wasm` ESM imports, import maps, `NODE_PATH`.
-> 6. §4.6: JSX / `.tsx` on load.
+> 5. §4.6: JSX / `.tsx` on load.
 
 ---
 
@@ -319,15 +318,22 @@ for (`HostLink::vouched`); the audit is in `src/nbexec/gc.rs`.
 ### 4.2 Module system & package resolution
 
 CommonJS (with `Module._load` and `require.extensions` hooks), Node resolution
-(`exports` / `imports` / conditions / `type`), ESM↔CJS interop and `import.meta`
-are in `src/host/{cjs,resolve,cjs_lexer}.rs`. Fixtures live in `testdata/node/`
-and are driven by `tests/host_cjs.rs`.
+(`exports` / `imports` / conditions / `type`, `NODE_PATH` and the global
+folders), ESM↔CJS interop with Node 22's synchronous `require(esm)`, `.wasm`
+ES-module imports (on by default), `--import-map=<file>` and `import.meta` are
+in `src/host/{cjs,resolve,cjs_lexer}.rs` and `src/nbexec/module.rs`. Fixtures
+live in `testdata/node/` and are driven by `tests/host_cjs.rs`.
 
-- **Synchronous `require(esm)`:** today it throws `ERR_REQUIRE_ESM`, the pre-22
-  behaviour, on purpose, because it needs the module loader re-entered from a
-  host call. Node 22 supports it.
-- **`.wasm` ES-module imports** (neither the resolver nor the loader knows
-  wasm), **import maps**, and **`NODE_PATH`** with the global folders.
+- **`require(esm)` edges:** `process.features.require_module` is not set
+  (`src/host/js/process.js`); the "Cannot import CommonJS Module" cycle check
+  misses CommonJS loads started through `Module.prototype.load`; a graph with
+  both a link error and top-level `await`, required twice, reports the async
+  error where Node reports a cycle.
+- **`.wasm` imports:** a module that fails to compile throws when it evaluates;
+  Node throws at load.
+- **Import maps:** only `file:` and `node:` targets; `integrity` is ignored;
+  `-e` module source does not use the map.
+- **`import()` from CommonJS** evaluates synchronously.
 - **Source maps beyond stack traces:** only stack frames and an uncaught
   error's source line are mapped (`--enable-source-maps`).
 
@@ -452,10 +458,6 @@ groups (`src/host/lazy.rs`). The CLI also has a REPL, `compile`, a code cache,
 
 - **JSX / `.tsx`.**
 - **The permission model** (`--permission`, `src/host/permission.rs`):
-  - A refused ES import has Node's message but no `code` / `permission` /
-    `resource`, because module-host errors are plain text (`nbexec/module.rs`).
-  - `package.json` reads during resolution are not checked; Node 22 refuses
-    `require('pkg')` without read access.
   - `require('x.node')` gives `ERR_DLOPEN_FAILED`, not `ERR_DLOPEN_DISABLED`.
   - `os` and `dns` read `/proc` and `/etc` through `fs`, so they fall back to
     placeholder values unless granted.
