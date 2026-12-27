@@ -33,6 +33,7 @@ fn strings(cx: &mut Ctx<'_>, v: NanBox) -> Result<Vec<String>, NanBox> {
 /// `wasiCreate(handle, args, envPairs, preopenPairs)`: attaches a context to
 /// the object `handle`. Pairs are flat `[k0, v0, k1, v1, …]` arrays.
 fn wasi_create(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    super::permission::check(cx, super::permission::Scope::Wasi)?;
     let handle = arg(args, 0);
     let argv = strings(cx, arg(args, 1))?;
     let env = strings(cx, arg(args, 2))?;

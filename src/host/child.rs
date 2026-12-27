@@ -425,6 +425,7 @@ fn arg(args: &[NanBox], i: usize) -> NanBox {
 /// on the loop thread as `("data", fd, buffer)`, `("end", fd)` and
 /// `("exit", code, signal)`.
 fn spawn_async(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    super::permission::check(cx, super::permission::Scope::ChildProcess)?;
     let file = cx.to_string(arg(args, 0))?;
     let list = arg(args, 1);
     let opts = arg(args, 2);

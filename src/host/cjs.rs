@@ -825,6 +825,7 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
     });
     let read = interp.register_fn("read", 1, |cx, _t, args| {
         let p = str_arg(cx, args, 0)?;
+        super::permission::check_fs(cx, &[(super::permission::Access::Read, &p)])?;
         // A TypeScript file is served type-stripped (ROADMAP §4.6).
         match super::resolve::read_source(Path::new(&p)) {
             Ok(s) => Ok(cx.string(&s)),
@@ -1244,6 +1245,7 @@ impl ModuleHost for NodeModuleHost {
         if let Some(name) = key.strip_prefix("node:") {
             return self.builtin_facade(name);
         }
+        super::permission::module_read(key)?;
         let read = || {
             super::resolve::read_source(Path::new(key)).map_err(|e| match e {
                 super::resolve::SourceError::Syntax(m) => m,

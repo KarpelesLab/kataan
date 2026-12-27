@@ -58,6 +58,8 @@ function spawnSync(file, args, opts) {
       stdio: stdioModes(opts.stdio)
     });
   } catch (e) {
+    // (`--permission` refusing it throws, as in Node.)
+    if (e && e.code === "ERR_ACCESS_DENIED") throw e;
     e.path = file;
     e.spawnargs = spawnargs.slice(1);
     return { pid: 0, output: null, stdout: null, stderr: null, status: null, signal: null, error: e };

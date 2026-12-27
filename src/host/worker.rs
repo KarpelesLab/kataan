@@ -211,6 +211,7 @@ fn worker_info(cx: &mut Ctx<'_>, _args: &[NanBox]) -> Result<NanBox, NanBox> {
 /// returns `{ id, threadId }`. `onEvent` runs on this thread as
 /// `("online")`, `("error", value)`, `("exit", code)`.
 fn worker_start(cx: &mut Ctx<'_>, args: &[NanBox]) -> Result<NanBox, NanBox> {
+    super::permission::check(cx, super::permission::Scope::WorkerThreads)?;
     let spec = cx.to_string(arg(args, 0))?;
     let program = if cx.to_boolean(arg(args, 1)) {
         Program::Eval(spec)
