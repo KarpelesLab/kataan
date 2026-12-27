@@ -281,9 +281,12 @@ function makeRequire(mod) {
     if (typeof request !== "string" || request === "") resolveFrom(mod, request);
     return Module._resolveFilename(request, mod, false, options);
   };
+  // (A relative request is looked up in the module's directory; a bare
+  // one in its `node_modules` walk, then the global folders.)
   resolve.paths = function paths(id) {
     if (id.slice(0, 5) === "node:" || id in builtins) return null;
-    return mod ? mod.paths.slice() : nodeModulePaths(hCwd());
+    if (/^\.\.?(?:[\\/]|$)/.test(id)) return [mod ? mod.path : "."];
+    return (mod ? mod.paths : nodeModulePaths(hCwd())).concat(modulePaths);
   };
   require.resolve = resolve;
   require.main = mainModule;
@@ -584,8 +587,30 @@ Module.enableCompileCache = function enableCompileCache(cacheDir) {
 };
 Module.flushCompileCache = function flushCompileCache() {};
 Module.getCompileCacheDir = function getCompileCacheDir() { return undefined; };
-var home = g.process && g.process.env ? (g.process.env.HOME || g.process.env.USERPROFILE) : undefined;
-Module.globalPaths = (home ? [home + SEP + ".node_modules", home + SEP + ".node_libraries"] : []);
+// The global folders `require` looks a package up in after the
+// `node_modules` walk: `NODE_PATH`'s entries, `$HOME/.node_modules`,
+// `$HOME/.node_libraries`, `$PREFIX/lib/node` (the executable in
+// `$PREFIX/bin`; in `$PREFIX` on Windows) — read from the environment again
+// by `Module._initPaths()`.
+var modulePaths = [];
+var hSetPaths = h.setPaths;
+Module._initPaths = function () {
+  var p = g.process, env = (p && p.env) || {}, win = SEP === "\\";
+  var home = win ? env.USERPROFILE : env.HOME;
+  var paths = [];
+  if (gPath && p && typeof p.execPath === "string") {
+    var prefix = win ? gPath.resolve(p.execPath, "..") : gPath.resolve(p.execPath, "..", "..");
+    paths.push(gPath.resolve(prefix, "lib", "node"));
+  }
+  if (home && gPath) paths.unshift(gPath.resolve(home, ".node_modules"), gPath.resolve(home, ".node_libraries"));
+  if (env.NODE_PATH) {
+    paths = String(env.NODE_PATH).split(win ? ";" : ":").filter(function (e) { return e !== ""; }).concat(paths);
+  }
+  modulePaths = paths;
+  Module.globalPaths = paths.slice();
+  hSetPaths(paths);
+};
+Module._initPaths();
 var wrapper = ["(function (exports, require, module, __filename, __dirname) { ", "\n});"];
 var wrap = function wrap(script) { return wrapper[0] + script + wrapper[1]; };
 defProp(Module, "wrap", { configurable: true, enumerable: false,
@@ -874,6 +899,17 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
         r.add_builtin(&name, names);
         Ok(NanBox::undefined())
     });
+    let r = resolver.clone();
+    let set_paths = interp.register_fn("setPaths", 1, move |cx, _t, args| {
+        let list = args.first().copied().unwrap_or(NanBox::undefined());
+        let mut paths = Vec::new();
+        for i in 0..cx.array_len(list).unwrap_or(0) {
+            let v = cx.array_get(list, i);
+            paths.push(PathBuf::from(cx.to_string(v)?));
+        }
+        r.set_global_paths(paths);
+        Ok(NanBox::undefined())
+    });
     // `require()` of an ES module: its graph evaluated now, from inside this
     // call — which the graph's own `require()`s re-enter.
     let require_module = interp.register_reentrant_fn("requireModule", 3, |cx, _t, args| {
@@ -945,6 +981,7 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
         ("format", format),
         ("read", read),
         ("addBuiltin", add),
+        ("setPaths", set_paths),
         ("requireModule", require_module),
         ("cwd", cwd),
     ] {

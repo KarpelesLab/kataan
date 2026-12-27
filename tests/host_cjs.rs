@@ -641,3 +641,24 @@ fn wasm_esm_imports() {
     assert_eq!(stdout, expected("wasm/main.mjs"), "stderr: {stderr}");
     assert_eq!(code, Some(0));
 }
+
+/// `NODE_PATH` and the global folders (`$HOME/.node_modules`,
+/// `$HOME/.node_libraries`, `$PREFIX/lib/node`) after the `node_modules`
+/// walk, for `require` only; `Module.globalPaths`, `require.resolve.paths`
+/// and `Module._initPaths()`.
+#[test]
+fn node_path_and_global_folders() {
+    let dir = fixture("nodepath");
+    let node_path = std::env::join_paths([dir.join("np1"), dir.join("np2")]).expect("NODE_PATH");
+    let home = dir.join("home");
+    let (stdout, stderr, code) = run_env(
+        "nodepath/main.cjs",
+        &[
+            ("NODE_PATH", node_path.to_str().expect("utf-8 path")),
+            ("HOME", home.to_str().expect("utf-8 path")),
+            ("USERPROFILE", home.to_str().expect("utf-8 path")),
+        ],
+    );
+    assert_eq!(stdout, expected("nodepath/main.cjs"), "stderr: {stderr}");
+    assert_eq!(code, Some(0));
+}

@@ -11,7 +11,10 @@
 //! - `#name` is looked up in the nearest `package.json` `imports` map.
 //! - Anything else is a package: a self-reference (the nearest `package.json`
 //!   has that `name` and an `exports` map), or `node_modules/<name>` found by
-//!   walking up from the referrer's directory. A package with an `exports`
+//!   walking up from the referrer's directory — and for `require`, then in
+//!   the global folders (`NODE_PATH`'s, `$HOME/.node_modules`,
+//!   `$HOME/.node_libraries`, `$PREFIX/lib/node`: [`Resolver::set_global_paths`]),
+//!   where a plain `<name>.js` file counts too. A package with an `exports`
 //!   map is reachable *only* through it (conditional exports with the
 //!   `require` / `import`, `node` and `default` conditions, `*` subpath
 //!   patterns, `null` exclusions); one without falls back to `main` / plain
@@ -505,6 +508,9 @@ pub struct Resolver {
     builtins: RefCell<BTreeMap<String, Vec<String>>>,
     packages: RefCell<BTreeMap<PathBuf, Option<Rc<PackageJson>>>>,
     formats: RefCell<BTreeMap<PathBuf, Format>>,
+    /// The folders `require` looks a package up in after the `node_modules`
+    /// walk, in order.
+    global_paths: RefCell<Vec<PathBuf>>,
 }
 
 /// Canonicalises `p` (falling back to `p` itself).
@@ -518,6 +524,14 @@ impl Resolver {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the global folders `require` looks a package up in after the
+    /// `node_modules` walk (Node's `Module.globalPaths`): `NODE_PATH`'s
+    /// entries, then `$HOME/.node_modules`, `$HOME/.node_libraries` and
+    /// `$PREFIX/lib/node`. An ES module `import` does not use them.
+    pub fn set_global_paths(&self, paths: Vec<PathBuf>) {
+        *self.global_paths.borrow_mut() = paths;
     }
 
     /// Registers builtin `name` with its export names.
@@ -738,28 +752,56 @@ impl Resolver {
         }
         let mut cur = Some(base);
         while let Some(d) = cur {
-            if d.file_name().is_none_or(|n| n != "node_modules") {
-                let dir = d.join("node_modules").join(name);
-                if dir.is_dir() {
-                    let pkg = self.read_package(&dir);
-                    if let Some(exports) = pkg.as_ref().and_then(|p| p.exports.as_ref()) {
-                        return self.exports_resolve(&dir, exports, &subpath, kind, spec);
-                    }
-                    let found = if sub.is_empty() {
-                        self.load_as_file(&dir)
-                            .or_else(|| self.load_as_directory(&dir))
-                    } else {
-                        let p = dir.join(&sub[1..]);
-                        self.load_as_file(&p).or_else(|| self.load_as_directory(&p))
-                    };
-                    if let Some(f) = found {
-                        return Ok(Resolved::File(f));
-                    }
-                }
+            if d.file_name().is_none_or(|n| n != "node_modules")
+                && let Some(r) = self.resolve_in(&d.join("node_modules"), name, sub, kind, spec)
+            {
+                return r;
             }
             cur = d.parent();
         }
+        if kind == Kind::Require {
+            let globals = self.global_paths.borrow().clone();
+            for g in &globals {
+                if let Some(r) = self.resolve_in(g, name, sub, kind, spec) {
+                    return r;
+                }
+            }
+        }
         Err(ResolveError::not_found(spec, base))
+    }
+
+    /// Package `name` (and its subpath `sub`, `""` or `/x`) in the folder
+    /// `root` (a `node_modules`, or a global folder): `None` when it is not
+    /// there.
+    fn resolve_in(
+        &self,
+        root: &Path,
+        name: &str,
+        sub: &str,
+        kind: Kind,
+        spec: &str,
+    ) -> Option<Result<Resolved, ResolveError>> {
+        let dir = root.join(name);
+        if !dir.is_dir() {
+            // `require` takes a file there too (`node_modules/x.js`).
+            if kind == Kind::Require && sub.is_empty() {
+                return self.load_as_file(&dir).map(|f| Ok(Resolved::File(f)));
+            }
+            return None;
+        }
+        let pkg = self.read_package(&dir);
+        if let Some(exports) = pkg.as_ref().and_then(|p| p.exports.as_ref()) {
+            let subpath = alloc::format!(".{sub}");
+            return Some(self.exports_resolve(&dir, exports, &subpath, kind, spec));
+        }
+        let p = if sub.is_empty() {
+            dir
+        } else {
+            dir.join(&sub[1..])
+        };
+        self.load_as_file(&p)
+            .or_else(|| self.load_as_directory(&p))
+            .map(|f| Ok(Resolved::File(f)))
     }
 
     /// `PACKAGE_EXPORTS_RESOLVE`: `subpath` (`.` or `./x`) through `exports`.

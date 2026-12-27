@@ -1,0 +1,28 @@
+fromnp1 np1 ./np1/fromnp1/index.js
+plainfile np1-plain-file ./np1/plainfile.js
+fromnp2 np2-main ./np2/fromnp2/main.js
+fromnp2/sub np2-sub ./np2/fromnp2/sub.js
+fromhome home-node_modules ./home/.node_modules/fromhome/index.js
+fromlib home-node_libraries ./home/.node_libraries/fromlib.js
+local local-node_modules ./node_modules/local/index.js
+not-exported ERR_PACKAGE_PATH_NOT_EXPORTED
+nowhere MODULE_NOT_FOUND
+globalPaths [
+  './np1',
+  './np2',
+  './home/.node_modules',
+  './home/.node_libraries',
+  '$PREFIX/lib/node'
+]
+paths-bare [
+  './np1',
+  './np2',
+  './home/.node_modules',
+  './home/.node_libraries',
+  '$PREFIX/lib/node'
+]
+paths-relative [ '.' ] [ '.' ]
+paths-builtin null null
+re-init [ './np2', './home/.node_modules' ] ./np2/fromnp1/index.js
+re-init onlynp1 MODULE_NOT_FOUND
+esm-import true

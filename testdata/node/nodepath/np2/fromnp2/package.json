@@ -1,0 +1,1 @@
+{ "name": "fromnp2", "exports": { ".": "./main.js", "./sub": "./sub.js" } }
