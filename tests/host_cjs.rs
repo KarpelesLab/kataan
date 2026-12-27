@@ -694,7 +694,9 @@ fn import_map_flag() {
 /// file>`), the loader's refused reads are Node's `ERR_ACCESS_DENIED`
 /// errors, with `permission` and `resource`: a package's `package.json`
 /// (read first to resolve it) and an ES module's source, for `require` and
-/// `import()` alike.
+/// `import()` alike. Unix-only, as `tests/host_permission.rs` is: the
+/// permission model is untested on Windows (ROADMAP §4.6).
+#[cfg(unix)]
 #[test]
 fn loader_reads_under_the_permission_model() {
     let main = fixture("esmperm/main.cjs");
