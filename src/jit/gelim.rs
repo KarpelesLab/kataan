@@ -124,18 +124,9 @@ impl<'a> StoreKeys<'a> {
                 },
                 GenericOp::Interp { .. } => match bc {
                     Op::StoreGlobal { name, .. } => s.keys.push(name.as_str()),
-                    // (A hidden slot's store names its key; a `super(…)`'s
-                    // constructor read stores nothing; `super(…)` itself and
-                    // a field initializer's run store what they store behind
-                    // the helper's call. A global's definition stays `any`:
-                    // a script body's loops, which make calls more often
-                    // than not, would pay for proofs every call empties.)
-                    Op::SetHidden { key, .. } if class_ops_enabled() => s.keys.push(key.as_str()),
-                    Op::SuperCtor { .. }
-                    | Op::SuperCall { .. }
-                    | Op::SuperCallArgs { .. }
-                    | Op::InitFields { .. }
-                        if class_ops_enabled() => {}
+                    // (A global's definition stays `any`: a script body's
+                    // loops, which make calls more often than not, would pay
+                    // for proofs every call empties.)
                     Op::NewObjectLit { lit, .. } => {
                         s.keys.extend(lit.keys.iter().map(|k| k.as_str()));
                     }
@@ -215,15 +206,6 @@ impl<'a> StoreKeys<'a> {
 fn helper_ops_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_HELPERKEYS").is_none_or(|v| v != "0"))
-}
-
-/// Whether [`StoreKeys`] knows the ops of class construction (a hidden
-/// slot's store, `super(…)` and its constructor read, a field
-/// initializer's run) by what they store (`KATAAN_JIT_CLASSKEYS=0`:
-/// as storing any key; read once per process).
-fn class_ops_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("KATAAN_JIT_CLASSKEYS").is_none_or(|v| v != "0"))
 }
 
 /// Whether `KATAAN_JIT_NUMKEYS=0` turns the numeric-key refinement of
