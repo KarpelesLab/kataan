@@ -32,8 +32,8 @@ them (`ROADMAP §4.5`); a closed section keeps its number in §1.
 > - **WASM:** the upstream spec suite passes 66,103 / 66,103 commands, the WPT
 >   `wasm/jsapi` suite 1,082 / 1,082 subtests, and WASI preview1 71 / 72.
 > - **JIT:** a generic tier with inline caches, inlining and a numeric tier, on
->   both x86-64 and aarch64. On `bench/js`, aarch64 runs about 14.8G guest
->   instructions against about 10.2G on x86-64.
+>   both x86-64 and aarch64. On `bench/js`, aarch64 runs about 14.5G guest
+>   instructions against about 10.3G on x86-64.
 >
 > **Next:**
 >
@@ -42,7 +42,7 @@ them (`ROADMAP §4.5`); a closed section keeps its number in §1.
 >    ones before adding more JIT code.
 > 2. aarch64's gap (§5.1, *aarch64*): nbody_like takes 3.6× x86-64's
 >    instructions (the numeric tier's field facts), and richards_like,
->    method_calls, fib and closures take 2–2.5×.
+>    method_calls, fib and closures take 1.9–2.4×.
 > 3. x86-64 against node on calls, method loops and derived construction (§5.1).
 > 4. Node figures for `bench/js2` / `js3`, and fresh steady-state runs of
 >    `js` / `js4` (§5).
@@ -482,28 +482,27 @@ groups (`src/host/lazy.rs`). The CLI also has a REPL, `compile`, a code cache,
 **Current state.** Node columns: `bench/run.sh` wall-clock ratios (kataan /
 node, lower is better), short whole-process runs at f8cde115 (2026-12-06) and
 steady state with the main loop scaled 4× at 890ae8b3 (2026-11-05). Instruction
-columns: x86-64 by callgrind at ca9959b2, aarch64 by qemu on 2026-12-27 (`~`:
-carried from the previous aarch64 count, within ±0.5%); across ISAs only a
-rough guide.
+columns: x86-64 by callgrind at ca9959b2, aarch64 by qemu at 5918d687
+(2026-12-27); across ISAs only a rough guide.
 
 | program | vs node, short | vs node, steady | x86-64 | aarch64 | a64 / x64 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| nbody_like | 1.1× | 1.75× | 0.93G | ~3.39G | 3.6× |
-| method_calls | 0.7× | 0.97× | 0.57G | 1.44G | 2.5× |
-| richards_like | 1.0× | 2.2× | 0.38G | 0.83G | 2.2× |
-| fib | 0.6× | — | 0.22G | 0.45G | 2.1× |
-| closures | 0.9× | 1.3× | 0.42G | 0.84G | 2.0× |
-| prop_access | 0.7× | 1.0× | 0.30G | ~0.56G | 1.8× |
-| string_build | 0.6× | 1.1× | 0.26G | ~0.35G | 1.3× |
-| loop_arith | 0.8× | 0.91× | 0.51G | ~0.61G | 1.2× |
+| nbody_like | 1.1× | 1.75× | 0.93G | 3.37G | 3.6× |
+| method_calls | 0.7× | 0.97× | 0.57G | 1.36G | 2.4× |
+| richards_like | 1.0× | 2.2× | 0.38G | 0.77G | 2.0× |
+| fib | 0.6× | — | 0.22G | 0.43G | 2.0× |
+| closures | 0.9× | 1.3× | 0.42G | 0.80G | 1.9× |
+| prop_access | 0.7× | 1.0× | 0.30G | 0.56G | 1.8× |
+| string_build | 0.6× | 1.1× | 0.26G | 0.35G | 1.3× |
+| loop_arith | 0.8× | 0.91× | 0.51G | 0.61G | 1.2× |
 | map_set | 0.8× | 0.72× | | | |
 | regex | 0.9× | 0.95× | | | |
 | json | 0.7× | 0.95× | | | |
 | sort | 0.9× | — | | | |
-| (those four together) | | | 4.66G | ~4.63G | 1.0× |
-| array_ops | 0.9× | 1.0× | 1.89G | ~1.67G | 0.9× |
-| objects_alloc | 0.2× | 0.34× | 0.11G | ~0.07G | 0.6× |
-| **total** | | | **10.26G** | **14.80G** | **1.44×** |
+| (those four together) | | | 4.66G | 4.53G | 1.0× |
+| array_ops | 0.9× | 1.0× | 1.89G | 1.65G | 0.9× |
+| objects_alloc | 0.2× | 0.34× | 0.11G | 0.07G | 0.6× |
+| **total** | | | **10.26G** | **14.49G** | **1.41×** |
 
 objects_alloc no longer measures allocation (its objects are scalar-replaced).
 `bench/js4` against node (2026-12-10/11): derived_class ~2–3×, dstr_swap 1.8×,
@@ -670,22 +669,29 @@ copied from a template)
 - The interpreter's code layout moves `bench/js/fib.js` by ±9% between
   identical builds: measure interpreter changes in instructions.
 
-**aarch64** (14.80G against x86-64's 10.26G on `bench/js`; per iteration, qemu)
+**aarch64** (14.49G against x86-64's 10.26G on `bench/js`; per iteration, qemu)
 
-- **richards_like** (0.83G against 0.38G): the polymorphic
-  `this.tasks[i].run(this)` guard costs ~100 instructions a call through its
-  memos. The method guards whose receivers come from several classes
-  (`take` / `give`) are also slow, because the layout proof keeps one layout.
-  A direct-mapped memo by `[[Prototype]]` was tried and saved nothing.
-- **method_calls** (1.44G against 0.57G): its three guards cost ~175 an
-  iteration (x86-64 ~115); its arithmetic checks for Numbers where x86-64
-  compiles in Number-only field facts (aarch64 compiles with fresh caches); it
-  reads the class binding's cell.
-- **fib** (0.45G against 0.22G): the native call sequence costs ~86 a call.
-  x86-64's headerless calls, lazy hidden counts and whole-activation limit
-  proofs are not ported.
-- **closures** (0.84G against 0.42G): the fresh-closure guard decodes its
-  callee, and box reads and writes and `MakeClosure` are slow.
+- **method_calls** (1.36G against 0.57G): its arithmetic checks for Numbers in
+  fields that only ever hold them (x86-64's numeric tier compiles in
+  Number-only field facts); the inlined `new Vec` allocation and its field adds
+  cost ~120 an iteration; it reads the class binding's cell.
+- **richards_like** (0.77G against 0.38G): the polymorphic
+  `this.tasks[i].run(this)` guard costs ~90 a call (x86-64 keeps a
+  self-contained memo per way, proved until the next call); the `sched.route`
+  method read costs ~65 (x86-64 ~5), and a proof for it needs frame words
+  beyond the prologue's 496-byte reach. A direct-mapped memo by `[[Prototype]]`
+  and a `GetMethod` result proof were tried and saved nothing.
+- **Native calls** (fib 0.43G against 0.22G, ~163 a call): a call from an
+  inlined body runs a 36-instruction stub to build its frame header (x86-64
+  pushes it as part of the call); aarch64 bumps `ctx.call_depth` on every
+  native call where x86-64 does not, which likely also skips GC safepoints
+  inside native callees. x86-64's headerless calls and lazy hidden counts are
+  not ported.
+- **closures** (0.80G against 0.42G): the `fs[i](r)` guard decodes each new
+  closure and walks its captured cell; box reads and writes and `MakeClosure`
+  are slow.
+- **Code layout:** unconditional branches around slow paths are 5–6% of
+  aarch64 JIT instructions; the assembler has no cold sections.
 - **Numeric tier:** carried fields and field facts are missing; Number checks
   stay on reads of Number-only slots (reading an invariant receiver's field once
   per entry would save ~3% of nbody_like's `step`); a region that keeps leaving
@@ -694,8 +700,8 @@ copied from a template)
   overflow check and a materialized bound on each step.
 - **Receiver cache** (`src/jit/a64_recv.rs` lists what x86-64 has on top):
   ways that survive a call while the arena did not move, a walk register's
-  stride prediction, the speculative loops' `known` sites, and binding-cell and
-  truthiness-test ways.
+  stride prediction, the speculative loops' `known` sites, and truthiness-test
+  ways.
 - **Inlining and objects:** lazily pending markers; inlining callees that make
   tail calls (`inline::untail`); the pre-initialised `new` (x86-64's `PreInit`;
   the fresh adds leave ~15 an add); a far array's growth past the pooled part's
