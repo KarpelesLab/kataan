@@ -995,9 +995,56 @@ pub fn install(interp: &mut Interp) -> NodeModuleHost {
         .realm_mut()
         .set_property(g, "__kataan_cjs_host", NanBox::handle(h.to_raw()));
     run_source(interp, PRELUDE, &[]).expect("the CommonJS loader prelude runs");
+    if let Some(map) = IMPORT_MAP.get() {
+        resolver.set_import_map(map.clone());
+    }
     let host = NodeModuleHost { resolver };
     interp.set_module_host(Rc::new(host.clone()));
     host
+}
+
+/// The import map `--import-map=<file>` named ([`take_import_map_flag`]):
+/// every interpreter [`install`] sets up resolves ES module imports through
+/// it.
+static IMPORT_MAP: std::sync::OnceLock<super::resolve::ImportMap> = std::sync::OnceLock::new();
+
+/// Takes `--import-map=<file>` (or `--import-map <file>`) out of `args`,
+/// given among the options before the command or right after `run` /
+/// `eval`, and reads that import map (the HTML standard's, as Deno takes one): the ES module
+/// imports of every interpreter [`install`] sets up from then on go through
+/// it. Node has no import maps; `require` does not use it.
+///
+/// # Errors
+/// The file cannot be read, or is not an import map.
+pub fn take_import_map_flag(args: &mut Vec<String>) -> Result<(), String> {
+    const FLAG: &str = "--import-map";
+    // (The options: the `--` arguments before the script, after `run` /
+    // `eval` if that comes first.)
+    let first = usize::from(matches!(
+        args.first().map(String::as_str),
+        Some("run" | "eval")
+    ));
+    let Some(at) = (first..args.len())
+        .take_while(|&i| args[i].starts_with("--"))
+        .find(|&i| args[i] == FLAG || args[i].starts_with("--import-map="))
+    else {
+        return Ok(());
+    };
+    let flag = args.remove(at);
+    let file = match flag.strip_prefix("--import-map=") {
+        Some(f) => String::from(f),
+        None if at < args.len() => args.remove(at),
+        None => return Err(String::from("--import-map needs a file")),
+    };
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| alloc::format!("cannot read the import map {file}: {e}"))?;
+    let abs = std::fs::canonicalize(&file)
+        .map_or_else(|_| PathBuf::from(&file), super::winpath::clean_path);
+    let base = super::winpath::path_to_file_url(&abs.to_string_lossy(), cfg!(windows));
+    let map = super::resolve::ImportMap::parse(&text, &base)
+        .map_err(|e| alloc::format!("{file}: {e}"))?;
+    let _ = IMPORT_MAP.set(map);
+    Ok(())
 }
 
 /// The CommonJS wrapper's parameters.
@@ -1181,6 +1228,41 @@ impl NodeModuleHost {
         &self.resolver
     }
 
+    /// What the import map (`--import-map`) maps `specifier`, imported from
+    /// the module `referrer` (the working directory's for the entry), to.
+    fn mapped_import(
+        &self,
+        specifier: &str,
+        referrer: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if !self.resolver.has_import_map() {
+            return Ok(None);
+        }
+        let file_url = |p: &str| super::winpath::path_to_file_url(p, cfg!(windows));
+        let referrer = match referrer {
+            Some(r) if Path::new(r).is_absolute() => file_url(r),
+            Some(r) => String::from(r),
+            None => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+                let mut url = file_url(&cwd.to_string_lossy());
+                if !url.ends_with('/') {
+                    url.push('/');
+                }
+                url
+            }
+        };
+        let Some(url) = self.resolver.map_import(specifier, &referrer)? else {
+            return Ok(None);
+        };
+        if url.starts_with("file:") || url.starts_with("node:") {
+            Ok(Some(url))
+        } else {
+            Err(alloc::format!(
+                "Cannot import '{specifier}': the import map maps it to {url}, and only file: and node: URLs load"
+            ))
+        }
+    }
+
     /// The facade module for builtin `name`.
     fn builtin_facade(&self, name: &str) -> Result<String, String> {
         let names = self
@@ -1309,6 +1391,15 @@ impl ModuleHost for NodeModuleHost {
         if specifier == MODULE_SOURCE_KEY {
             return Ok(MODULE_SOURCE_KEY.to_string());
         }
+        // An import map's entry first (a `file:` or `node:` URL).
+        let mapped;
+        let specifier = match self.mapped_import(specifier, referrer)? {
+            Some(url) => {
+                mapped = url;
+                mapped.as_str()
+            }
+            None => specifier,
+        };
         let base = match referrer {
             Some(r) if !r.starts_with("node:") => Path::new(r)
                 .parent()

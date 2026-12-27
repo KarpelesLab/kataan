@@ -1,0 +1,7 @@
+lib v1 | lib v1 helper | function | new.mjs (mapped from ./old.mjs) | scoped sees lib v2
+meta.resolve true
+blocked true
+not-a-url true
+remote true
+lib/../../main.mjs true
+require MODULE_NOT_FOUND

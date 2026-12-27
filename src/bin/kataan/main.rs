@@ -115,6 +115,10 @@ fn run_main() -> ExitCode {
     // `--cache-dir DIR` (before the command, or right after `run`/`eval`).
     ktbc::take_cache_flag(&mut args);
     take_source_maps_flag(&mut args, node_options.as_deref());
+    if let Err(e) = kataan::host::cjs::take_import_map_flag(&mut args) {
+        eprintln!("kataan: {e}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     // `-e` / `-p` source (`kataan -e CODE`, `kataan run -p CODE`, ...).
@@ -721,8 +725,8 @@ fn take_permission_flags(
         i += match a.as_str() {
             "run" | "eval" if i == 0 => 1,
             "--enable-source-maps" => 1,
-            "--cache-dir" => 2,
-            a if a.starts_with("--cache-dir=") => 1,
+            "--cache-dir" | "--import-map" => 2,
+            a if a.starts_with("--cache-dir=") || a.starts_with("--import-map=") => 1,
             _ => break Ok(()),
         };
     };
@@ -1119,6 +1123,7 @@ fn print_usage() {
          kataan run --cache-dir <DIR> <FILE>  run a script through a bytecode cache (or KATAAN_CACHE_DIR)\n    \
          kataan --permission [--allow-fs-read=<PATH|*>] [--allow-fs-write=<PATH|*>] [--allow-child-process]\n    \
                 [--allow-worker] [--allow-wasi] [--allow-addons] <FILE>  run under Node's permission model\n    \
+         kataan run --import-map=<FILE> <FILE>  resolve ES module imports through an import map\n    \
          kataan --version          print the version\n    \
          kataan --help             show this help",
         kataan::VERSION

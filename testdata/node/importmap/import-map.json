@@ -1,0 +1,16 @@
+{
+  "imports": {
+    "lib": "./vendor/lib/index.mjs",
+    "lib/": "./vendor/lib/",
+    "fs-alias": "node:fs",
+    "./old.mjs": "./new.mjs",
+    "blocked": null,
+    "not-a-url": "vendor/lib/index.mjs",
+    "remote": "https://example.com/remote.js"
+  },
+  "scopes": {
+    "./scoped/": {
+      "lib": "./vendor/lib-v2/index.mjs"
+    }
+  }
+}

@@ -511,6 +511,8 @@ pub struct Resolver {
     /// The folders `require` looks a package up in after the `node_modules`
     /// walk, in order.
     global_paths: RefCell<Vec<PathBuf>>,
+    /// The import map ES module imports go through first, if any.
+    import_map: RefCell<Option<Rc<ImportMap>>>,
 }
 
 /// Canonicalises `p` (falling back to `p` itself).
@@ -532,6 +534,28 @@ impl Resolver {
     /// `$PREFIX/lib/node`. An ES module `import` does not use them.
     pub fn set_global_paths(&self, paths: Vec<PathBuf>) {
         *self.global_paths.borrow_mut() = paths;
+    }
+
+    /// Sets the import map ES module imports go through first
+    /// ([`Self::map_import`]).
+    pub fn set_import_map(&self, map: ImportMap) {
+        *self.import_map.borrow_mut() = Some(Rc::new(map));
+    }
+
+    /// What the import map (if any) maps `specifier`, imported from the
+    /// module at URL `referrer`, to: `None` when it has no entry for it.
+    ///
+    /// # Errors
+    /// The import map blocks the specifier.
+    pub fn map_import(&self, specifier: &str, referrer: &str) -> Result<Option<String>, String> {
+        let map = self.import_map.borrow().clone();
+        map.map_or(Ok(None), |m| m.resolve(specifier, referrer))
+    }
+
+    /// Whether an import map is set.
+    #[must_use]
+    pub fn has_import_map(&self) -> bool {
+        self.import_map.borrow().is_some()
     }
 
     /// Registers builtin `name` with its export names.
@@ -1057,6 +1081,218 @@ pub fn path_of_file_url(rest: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// ---------------------------------------------------------------------------
+// Import maps (`--import-map=<file>`, the way Deno reads one): the WHATWG
+// HTML import map, `imports` and `scopes`, over `file:` URLs.
+// ---------------------------------------------------------------------------
+
+/// A specifier map: (normalized specifier key, address — `None` blocks the
+/// key), sorted by key in descending order, so a longer prefix comes first.
+type SpecifierMap = Vec<(String, Option<String>)>;
+
+/// A parsed import map, its URLs resolved against the map's own URL.
+#[derive(Clone, Debug, Default)]
+pub struct ImportMap {
+    /// The top-level `imports`.
+    imports: SpecifierMap,
+    /// The `scopes`: (scope prefix URL, its specifier map), sorted by prefix
+    /// in descending order.
+    scopes: Vec<(String, SpecifierMap)>,
+}
+
+impl ImportMap {
+    /// Parses the import map JSON `text` whose URL is `base` (a `file:` URL).
+    /// An entry whose address is not a URL (or whose key ends in `/` but its
+    /// address does not) blocks its key, as the HTML standard has it.
+    ///
+    /// # Errors
+    /// Malformed JSON, or a member of the wrong type.
+    pub fn parse(text: &str, base: &str) -> Result<ImportMap, String> {
+        let json = Json::parse(text).ok_or("the import map is not valid JSON")?;
+        if !matches!(json, Json::Obj(_)) {
+            return Err(String::from("the import map must be a JSON object"));
+        }
+        let imports = match json.get("imports") {
+            None => Vec::new(),
+            Some(m @ Json::Obj(_)) => specifier_map(m, base),
+            Some(_) => {
+                return Err(String::from(
+                    "the import map's \"imports\" must be an object",
+                ));
+            }
+        };
+        let mut scopes = Vec::new();
+        match json.get("scopes") {
+            None => {}
+            Some(Json::Obj(members)) => {
+                for (prefix, map) in members {
+                    if !matches!(map, Json::Obj(_)) {
+                        return Err(alloc::format!(
+                            "the import map's scope \"{prefix}\" must be an object"
+                        ));
+                    }
+                    if let Some(prefix) = absolute_url(prefix).or_else(|| url_join(base, prefix)) {
+                        scopes.retain(|(p, _): &(String, SpecifierMap)| *p != prefix);
+                        scopes.push((prefix, specifier_map(map, base)));
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(String::from(
+                    "the import map's \"scopes\" must be an object",
+                ));
+            }
+        }
+        scopes.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(ImportMap { imports, scopes })
+    }
+
+    /// What `specifier`, imported from the module at URL `referrer`, maps
+    /// to: the URL of the first matching entry of the scopes that contain
+    /// `referrer` (innermost first), then of `imports`; `None` when none does.
+    ///
+    /// # Errors
+    /// The entry that matched is blocked, or its prefix match would leave
+    /// its address (`../` past it).
+    pub fn resolve(&self, specifier: &str, referrer: &str) -> Result<Option<String>, String> {
+        let as_url = url_like(specifier, referrer);
+        let normalized = as_url.as_deref().unwrap_or(specifier);
+        // (A prefix match needs a bare specifier or a hierarchical URL.)
+        let prefixable = as_url.as_deref().is_none_or(|u| u.contains("://"));
+        for (prefix, map) in &self.scopes {
+            let inside = prefix == referrer
+                || (prefix.ends_with('/') && referrer.starts_with(prefix.as_str()));
+            if inside && let Some(url) = map_match(map, normalized, prefixable, specifier)? {
+                return Ok(Some(url));
+            }
+        }
+        map_match(&self.imports, normalized, prefixable, specifier)
+    }
+}
+
+/// The normalized specifier map of the JSON object `map` (see [`ImportMap::parse`]).
+fn specifier_map(map: &Json, base: &str) -> SpecifierMap {
+    let Json::Obj(members) = map else {
+        return Vec::new();
+    };
+    let mut out: SpecifierMap = Vec::new();
+    for (key, value) in members {
+        if key.is_empty() {
+            continue;
+        }
+        let key = url_like(key, base).unwrap_or_else(|| key.clone());
+        let address = match value {
+            Json::Str(v) => url_like(v, base),
+            _ => None,
+        }
+        .filter(|a| !key.ends_with('/') || a.ends_with('/'));
+        out.retain(|(k, _)| *k != key);
+        out.push((key, address));
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
+/// The entry of `map` that `normalized` (the specifier, as a URL when it is
+/// URL-like) matches: exactly, or by a `/`-ended key prefix.
+fn map_match(
+    map: &SpecifierMap,
+    normalized: &str,
+    prefixable: bool,
+    specifier: &str,
+) -> Result<Option<String>, String> {
+    let blocked = || alloc::format!("the import map blocks '{specifier}'");
+    for (key, address) in map {
+        if key == normalized {
+            return address.clone().map(Some).ok_or_else(blocked);
+        }
+        if prefixable && key.ends_with('/') && normalized.starts_with(key.as_str()) {
+            let address = address.as_deref().ok_or_else(blocked)?;
+            let after = &normalized[key.len()..];
+            return match url_join(address, after) {
+                Some(url) if url.starts_with(address) => Ok(Some(url)),
+                _ => Err(alloc::format!(
+                    "the import map's entry for '{key}' cannot resolve '{specifier}' outside {address}"
+                )),
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// `specifier` as a URL when it is URL-like: a path (`/`, `./`, `../`)
+/// resolved against `base`, or an absolute URL; `None` for a bare one.
+fn url_like(specifier: &str, base: &str) -> Option<String> {
+    if specifier.starts_with('/') || specifier.starts_with("./") || specifier.starts_with("../") {
+        return url_join(base, specifier);
+    }
+    absolute_url(specifier)
+}
+
+/// `s` when it is an absolute URL (`scheme:…`), its scheme lowercased.
+fn absolute_url(s: &str) -> Option<String> {
+    let colon = s.find(':')?;
+    let scheme = &s[..colon];
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    (first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+    .then(|| alloc::format!("{}{}", scheme.to_ascii_lowercase(), &s[colon..]))
+}
+
+/// The relative reference `rel` (a path, maybe with a query or fragment)
+/// resolved against the hierarchical URL `base` (`scheme://authority/path`),
+/// its `.` / `..` segments removed and the characters a URL path escapes
+/// percent-encoded; `None` when `base` is not hierarchical.
+fn url_join(base: &str, rel: &str) -> Option<String> {
+    let start = base.find("://")? + 3;
+    let path_at = base[start..].find('/').map_or(base.len(), |i| start + i);
+    let origin = &base[..path_at];
+    let base_path = base[path_at..].split(['?', '#']).next().unwrap_or("");
+    let cut = rel.find(['?', '#']).unwrap_or(rel.len());
+    let (rel_path, suffix) = rel.split_at(cut);
+    let joined = if rel_path.starts_with('/') {
+        String::from(rel_path)
+    } else {
+        let dir = base_path.rfind('/').map_or("/", |i| &base_path[..=i]);
+        alloc::format!("{dir}{rel_path}")
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    let parts: Vec<&str> = joined.split('/').skip(1).collect();
+    for (i, seg) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        match *seg {
+            "." => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+        if last && matches!(*seg, "." | "..") {
+            segments.push("");
+        }
+    }
+    let mut url = String::from(origin);
+    for seg in &segments {
+        url.push('/');
+        for c in seg.chars() {
+            if c <= ' ' || matches!(c, '"' | '<' | '>' | '`' | '{' | '}') || !c.is_ascii() {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    url.push_str(&alloc::format!("%{b:02X}"));
+                }
+            } else {
+                url.push(c);
+            }
+        }
+    }
+    if segments.is_empty() {
+        url.push('/');
+    }
+    url.push_str(suffix);
+    Some(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,6 +1345,66 @@ mod tests {
             ]))
         );
         assert!(Json::parse("{,}").is_none());
+    }
+
+    #[test]
+    fn import_maps_resolve_as_the_html_standard_has_it() {
+        let map = ImportMap::parse(
+            r#"{
+                "imports": {
+                    "a": "./x/a.mjs",
+                    "a/": "./x/a/",
+                    "../up/": "/abs/up/",
+                    "nope": null,
+                    "bare": "y/z.mjs",
+                    "dir/": "./file.mjs"
+                },
+                "scopes": { "./s/": { "a": "./s-a.mjs" }, "file:///m/s/t.mjs": { "a": "./t.mjs" } }
+            }"#,
+            "file:///m/map.json",
+        )
+        .unwrap();
+        let r = |s: &str, from: &str| map.resolve(s, from);
+        let from = "file:///m/main.mjs";
+        assert_eq!(r("a", from).unwrap().as_deref(), Some("file:///m/x/a.mjs"));
+        assert_eq!(
+            r("a/b/c.js", from).unwrap().as_deref(),
+            Some("file:///m/x/a/b/c.js")
+        );
+        // A URL-like key matches the specifier resolved against the referrer.
+        assert_eq!(r("../up/q.js", "file:///m/sub/x.mjs").unwrap(), None);
+        assert_eq!(r("./up/q.js", "file:///m/sub/x.mjs").unwrap(), None);
+        assert_eq!(
+            r("../up/q.js", "file:///m/x.mjs").unwrap().as_deref(),
+            Some("file:///abs/up/q.js")
+        );
+        // Scopes, the innermost first; outside them, `imports`.
+        assert_eq!(
+            r("a", "file:///m/s/u.mjs").unwrap().as_deref(),
+            Some("file:///m/s-a.mjs")
+        );
+        assert_eq!(
+            r("a", "file:///m/s/t.mjs").unwrap().as_deref(),
+            Some("file:///m/t.mjs")
+        );
+        assert_eq!(
+            r("a/k", "file:///m/s/u.mjs").unwrap().as_deref(),
+            Some("file:///m/x/a/k")
+        );
+        // Blocked: a null address, one that is not a URL, a `/`-ended key
+        // whose address is not, a match leaving its address.
+        assert!(r("nope", from).is_err());
+        assert!(r("bare", from).is_err());
+        assert!(r("dir/x", from).is_err());
+        assert!(r("a/../../q", from).is_err());
+        assert_eq!(r("other", from).unwrap(), None);
+        assert_eq!(
+            url_join("file:///a/b/c", "../d e/./f/").as_deref(),
+            Some("file:///a/d%20e/f/")
+        );
+        assert_eq!(url_join("file:///a/b", "..").as_deref(), Some("file:///"));
+        assert!(ImportMap::parse("[]", "file:///").is_err());
+        assert!(ImportMap::parse(r#"{"imports": 1}"#, "file:///").is_err());
     }
 
     #[test]

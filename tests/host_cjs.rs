@@ -662,3 +662,30 @@ fn node_path_and_global_folders() {
     assert_eq!(stdout, expected("nodepath/main.cjs"), "stderr: {stderr}");
     assert_eq!(code, Some(0));
 }
+
+/// `--import-map=<file>` (Node has none; this is the HTML standard's import
+/// map, as Deno reads one, so the expected output is written by hand): bare
+/// names, `/`-ended prefixes, URL-like keys, scopes, a `node:` address,
+/// blocked and unloadable entries, a prefix match that would leave its
+/// address; `import.meta.resolve` uses it, `require` does not.
+#[test]
+fn import_map_flag() {
+    let map = fixture("importmap/import-map.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_kataan"))
+        .arg("run")
+        .arg(format!(
+            "--import-map={}",
+            map.to_str().expect("utf-8 path")
+        ))
+        .arg(fixture("importmap/main.mjs"))
+        .current_dir(std::env::temp_dir())
+        .output()
+        .expect("spawn kataan");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected("importmap/main.mjs"),
+        "stderr: {stderr}"
+    );
+    assert!(out.status.success(), "stderr: {stderr}");
+}
